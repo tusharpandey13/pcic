@@ -44,7 +44,7 @@ test("T60 the transcript reader reads output_tokens; usageSince sums once per me
     e(4, "m3", { input_tokens: 1, output_tokens: 1000 }, { isSidechain: true }),
     e(5, null, { input_tokens: 2, output_tokens: 9, cache_creation_input_tokens: 30, cache_creation: { ephemeral_1h_input_tokens: 30 } }),
   ];
-  assert.equal(scan(lines).last.outputTokens, 9);
+  assert.equal(scan(lines).last?.outputTokens, 9);
   const u = usageSince(lines, Date.parse(at(1)));
   assert.deepEqual([u.input, u.output, u.cache_read, u.cache_write, u.write1h, u.entries], [5, 49, 200, 30, 30, 2]);
   assert.equal(u.newest, Date.parse(at(5)));
