@@ -163,7 +163,7 @@ export interface Rig { t: Tmp; clock: Clock; paseo: FakePaseo; pcic: Pcic; ctx: 
 
 export const agentPayload = (id: string, over: Record<string, unknown> = {}) => ({ id, workspaceId: "wks_1", parentAgentId: null, provider: "claude", cwd: "/tmp/parsekit", title: `Chat ${id}`, ...over });
 
-export interface RigOpts { cfg?: Record<string, unknown>; env?: Record<string, string>; cliTimeoutMs?: number; autoTurn?: boolean; autoCompact?: boolean }
+export interface RigOpts { cfg?: Record<string, unknown>; env?: Record<string, string>; cliTimeoutMs?: number; autoTurn?: boolean; autoCompact?: boolean; effects?: (awtDir: string | null) => Promise<"none" | "begun" | "unknown"> }
 /** Config defaults for fast, offline tests: 1h TTL, idle 55 min, a small threshold, no stagger. */
 export function rig(o: RigOpts = {}): Rig {
   const t = tmp(o.env);
@@ -174,7 +174,7 @@ export function rig(o: RigOpts = {}): Rig {
   const logs: string[] = [];
   let self: Rig | null = null;
   const paseo = new FakePaseo(() => self);
-  const pcic = createPcic({ env: t.env, now: clock.now, timer: clock.timer, log: (m) => logs.push(m), cliTimeoutMs: o.cliTimeoutMs });
+  const pcic = createPcic({ env: t.env, now: clock.now, timer: clock.timer, log: (m) => logs.push(m), cliTimeoutMs: o.cliTimeoutMs, effects: o.effects });
   paseo.now = clock.now;
   const ctx = { paseo };
   const call = (name: string, payload: unknown) => (pcic.hooks as any)[name](payload, ctx);

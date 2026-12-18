@@ -40,6 +40,8 @@ export const SCHEMA = {
   stateFile: ["", str], // a path template with {agentId} and {agentShort}; "" means none (the label pcic.state-file still applies)
   // $/M tokens per model family, from the Anthropic pricing page (18-Nov-2026). Matched by regex on the model id, first hit wins.
   prices: [null, (v) => v === null || (typeof v === "object" && !Array.isArray(v))],
+  // G12 (R58..R66): clear-and-respawn. One flag, `g12.enabled`, default false: with it off nothing below runs. Other keys are optional.
+  g12: [{ enabled: false }, (v) => !!v && typeof v === "object" && !Array.isArray(v) && (v.enabled === undefined || typeof v.enabled === "boolean")],
 };
 /** Family prices: [regex source, {input, write5m, write1h, read, output}]. Haiku 5.5 is the tier for prompts up to 100K. */
 export const PRICES = [

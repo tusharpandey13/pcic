@@ -10,6 +10,7 @@ import { PAUSE_CODES, RECORDS_TEXT, type Config } from "./types.js";
 import { runForced, runJob } from "./job.js";
 import { makeCards, type CardChoice } from "./card.js";
 import { cardsDir } from "./card.mjs";
+import { makeG12, type Effects } from "./lineage.js";
 
 export type State = "untracked" | "active" | "idle_wait" | "queued" | "checkpoint" | "compact" | "done" | "skipped";
 export interface Job { id: string; anchor: number; sent: number; ownSeen: number; foreign: boolean; startedAt: number; lastSendAt: number; ownOutcome: { code: string } | null }
@@ -32,6 +33,8 @@ export const coordRole = (l: Record<string, string> | undefined) => roleOf(l).so
 export const workerLabels = (l: Record<string, string> | undefined) => !coordRole(l) && (roleOf(l).includes("worker") || (l !== undefined && "ens.task" in l));
 export interface Deps {
   env: NodeJS.ProcessEnv; now?: () => number; timer?: Timer; log?: (m: string) => void; cliTimeoutMs?: number;
+  /** G12 (R62): the awt in-flight-effect query; the default stub answers "unknown", which blocks every clear. */
+  effects?: Effects;
 }
 const PARENT_LABEL = "paseo.parent-agent-id";
 
@@ -52,6 +55,7 @@ export function createPcic(deps: Deps) {
   const sender = makeSender({ paseo: () => paseo, cfg: () => cfg, env, timer, log, cliTimeoutMs: deps.cliTimeoutMs });
 
   const cards = makeCards({ home, env, now, cfg: () => cfg, store, log, paseo: () => paseo, sender });
+  const g12 = makeG12({ home, env, now, cfg: () => cfg, store, log, paseo: () => paseo, sender, effects: deps.effects }); // R58..R66, off unless g12.enabled
   const watchers = new Set<FSWatcher>();
 
   const reloadConfig = () => {
@@ -130,7 +134,7 @@ export function createPcic(deps: Deps) {
     const bg = num(s.backgroundWork?.count) ?? 0; a.bg = bg;
     // R59: background jobs are not part of the context and their notices arrive after a compaction; only the soft line waits for them.
     if (bg > 0 && (kind === "soft" || !coordinator(a))) return "background_work";
-    if (a.job?.foreign) return "not_idle";
+    if (a.job?.foreign || g12.busy(a.id)) return "not_idle";
     const used = num(s.lastUsage?.contextWindowUsedTokens);
     const tokens = used ? used : num(store.session(a.id)?.contextTokens) || null;
     if (tokens === null) return "unknown_context";
@@ -211,7 +215,8 @@ export function createPcic(deps: Deps) {
         }
         if (store.pause() !== null) { store.clearPause(); } // a foreign turn completed: requests work again
         reloadConfig();
-        try { const h = handle(a.id); await h.refresh(); absorb(a, h.current()); } catch {}
+        let snap: Snap | null = null;
+        try { const h = handle(a.id); await h.refresh(); snap = h.current(); absorb(a, snap); } catch {}
         if (agent.parentAgentId) a.parent = agent.parentAgentId;
         a.state = "active";
         if (claudeOnly(agent.provider) && (a.labels.pcic === "off" || excluded(a))) { a.state = "untracked"; return; }
@@ -219,10 +224,11 @@ export function createPcic(deps: Deps) {
         const fresh = rec && a.turnStart !== null && (num(rec.writtenAt) ?? 0) >= a.turnStart && num(rec.lastAssistantAt) !== null;
         schedule(a, fresh ? (rec as SessionRecord).lastAssistantAt : now());
         a.turnStart = null;
+        try { await g12.afterTurn(a, snap); } catch { log("pcic: g12 turn.after failed"); } // g12-R60: polled once per turn end, before the cost size check
         await afterTurn(a);
       } catch { log("pcic: turn.after failed"); }
     },
-    async "agent.archive.after"({ agent }: any) { agents.delete(agent?.id); },
+    async "agent.archive.after"({ agent }: any) { const a = agents.get(agent?.id); if (a) g12.archived(a); agents.delete(agent?.id); },
   };
 
   // ---- forced compaction (R58..R63) -----------------------------------------------------------
@@ -329,6 +335,7 @@ export function createPcic(deps: Deps) {
         }
       }
       await dequeue();
+      await g12.tick([...agents.values()].filter((a) => a.state !== "untracked")); // R63, R64
     } catch { log("pcic: sweep failed"); } finally { sweeping = false; }
   }
 
