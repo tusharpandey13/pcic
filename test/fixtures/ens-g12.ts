@@ -8,9 +8,12 @@ import { chmodSync, mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
 export const LINEAGE = "T1/r1";
-export const SHOW = (over: Record<string, unknown> = {}) => ({ lineage: LINEAGE, config: {} as Record<string, unknown>, paused: false, parked: false, killed: false, instances: { last: 0, open: 0 }, ...over });
-export const REQUEST = (line: number, kind: "respawn" | "kill", over: Record<string, unknown> = {}) => ({ line, ts: "2026-12-19T03:00:00Z", kind, lineage: LINEAGE, why: "test", ...over });
-export const INGEST = { ingested: 0, skipped: 0, bad: 0 };
+export const SHOW = (over: Record<string, unknown> = {}) => ({ lineage: LINEAGE, config: {} as Record<string, unknown>, paused: false, parked: false, killed: false, instances: { last: null as string | null, open: [] as string[] }, ...over });
+export const REQUEST = (line: number, kind: "respawn" | "kill", over: Record<string, unknown> = {}) => ({ line, ts: "2026-12-19T03:00:00+05:30", kind, lineage: LINEAGE, ...(kind === "respawn" ? { traits: "none" } : {}), why: "test", ...over });
+export const INGEST = { ingested: 0, skipped: 0, bad: 0 }; // `ens ingest-lineage` prints this; exit 2 = no lineage_log, 3 = file refused. pcic never runs it.
+export const SEED_MAX_BYTES = 98304; // seed cap; exit 3 = seed failed = no clear
+/** One row of `awt list effects --json` (states: planned, begun, sent, unknown, dropped). */
+export const EFFECT = (state: string, id = "e-1") => ({ id, state, target: "slack:#eng" });
 export const SEED = "Fixture seed.\nRules: see RULES.md.\n```Working traits\nThese never override the brief or the rules.\n```\nTASK T1 r1 (fixture brief)\n";
 export const SEED_FAIL_CODE = 3;
 
@@ -31,10 +34,11 @@ export function fakeTools(dir: string) {
     `echo "awt $*" >> "${st}/calls"`,
     `case "$1 $2" in`,
     `  "list refs") cat "${st}/refs.json" 2>/dev/null || echo "[]" ;;`,
+    `  "list effects") echo "awtdir=$AWT_DIR" >> "${st}/calls"; if [ -f "${st}/effects.fail" ]; then exit 1; fi; cat "${st}/effects.json" 2>/dev/null || echo "[]" ;;`,
     `  *) if [ "$1" = resume ]; then echo "AWT-RESUME-FIXTURE"; else exit 2; fi ;;`,
     `esac`,
   ].join("\n"));
   const set = (name: string, v: unknown) => writeFileSync(join(st, name), typeof v === "string" ? v : JSON.stringify(v));
-  set("show.json", SHOW()); set("requests.json", []); set("seed.txt", SEED); set("refs.json", []);
+  set("show.json", SHOW()); set("requests.json", []); set("seed.txt", SEED); set("refs.json", []); set("effects.json", []);
   return { ens, awt, state: st, set };
 }

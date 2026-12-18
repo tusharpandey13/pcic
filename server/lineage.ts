@@ -40,8 +40,19 @@ export interface LineageState {
   killed?: boolean; prevSession?: string | null; parkSeen?: boolean; lostWhy?: string;
 }
 export type Effects = (awtDir: string | null) => Promise<"none" | "begun" | "unknown">;
-/** R62 stub: the awt query that lists begun-not-marked effects does not exist yet, so the answer is "unknown", which blocks. */
+/** Kept for tests that want the fail-safe answer: "unknown" blocks a clear. */
 export const effectsStub: Effects = async () => "unknown";
+/** R62: rows of `awt list effects --json` -> the clear guard. `begun` (a send in flight) or `unknown` (a person must look) or any unreadable answer blocks; `planned`, `sent`, `dropped` do not. */
+export function effectsVerdict(rows: unknown): "none" | "begun" | "unknown" {
+  if (!Array.isArray(rows)) return "unknown";
+  let unknown = false;
+  for (const r of rows) {
+    const s = (r as { state?: unknown } | null)?.state;
+    if (s === "begun") return "begun";
+    if (s === "unknown" || typeof s !== "string") unknown = true;
+  }
+  return unknown ? "unknown" : "none";
+}
 
 export interface G12Deps {
   home: string; env: NodeJS.ProcessEnv; now: () => number; cfg: () => Config; store: Store; log: (m: string) => void;
@@ -58,22 +69,27 @@ const refName = (lineage: string, n: number) => `refs/wip/${lineage.replace(/[^A
 const sha256 = (s: string) => createHash("sha256").update(s).digest("hex");
 
 export function makeG12(d: G12Deps) {
-  const effects = d.effects ?? effectsStub;
   const busy = new Set<string>(); // agent ids with a clear in flight in this process
   const p = (...a: string[]) => join(d.home, "lineages", ...a);
   const g = (extra: Record<string, unknown> = {}) => g12Config(d.cfg(), extra);
   const on = () => d.cfg().enabled && d.cfg().g12?.enabled === true; // `enabled: false` still turns everything off (R2)
   const logPath = () => g().lineage_log || join(d.home, "lineage.jsonl");
 
-  const run = (bin: string, args: string[], o: { cwd?: string; ms?: number } = {}): Promise<Run> => new Promise((ok) => {
+  const run = (bin: string, args: string[], o: { cwd?: string; ms?: number; env?: NodeJS.ProcessEnv } = {}): Promise<Run> => new Promise((ok) => {
     try {
-      const c = execFile(bin, args, { cwd: o.cwd, env: d.env, timeout: o.ms ?? g().cmd_timeout_ms, killSignal: "SIGKILL", encoding: "utf8", maxBuffer: 4 * 1024 * 1024 },
+      const c = execFile(bin, args, { cwd: o.cwd, env: o.env ?? d.env, timeout: o.ms ?? g().cmd_timeout_ms, killSignal: "SIGKILL", encoding: "utf8", maxBuffer: 4 * 1024 * 1024 },
         (err, out) => ok({ code: err ? (typeof (err as any).code === "number" ? (err as any).code : 1) : 0, out: String(out ?? "") }));
       c.stdin?.end();
     } catch { ok({ code: 127, out: "" }); }
   });
   const ens = (args: string[]) => { const c = g(); return run(c.ens_bin, c.ens_dir ? [...args, "--dir", c.ens_dir] : args); };
   const json = (r: Run): any => { if (r.code !== 0) return null; try { return JSON.parse(r.out); } catch { return null; } };
+  // R62: `AWT_DIR=<dir> awt list effects --json` (read-only; about 280 ms on the box). No awt dir, a failed call or bad output is "unknown", which blocks.
+  const realEffects: Effects = async (awtDir) => {
+    if (!awtDir) return "unknown";
+    return effectsVerdict(json(await run(g().awt_bin, ["list", "effects", "--json"], { ms: 5000, env: { ...d.env, AWT_DIR: awtDir } })));
+  };
+  const effects = d.effects ?? realEffects;
 
   // ---- state (R59: the instance counter lives in $PCIC_HOME/lineages/) ----------------------------
   const load = (lineage: string): LineageState | null => readJson(p(`${safeName(lineage)}.json`));
@@ -174,7 +190,7 @@ export function makeG12(d: G12Deps) {
       }
     }
     if (show.killed && !st.killed && st.fired?.reason !== "killed") { st.fired = { reason: "killed", by: "backend", at: t, deadline: t, notified: true }; return; }
-    // the agent's own request (awt_compact_me / pcic compact-me), kept locally
+    // the agent's own request: `pcic compact-me` is the one request path (there is no awt tool for it), kept locally
     const req = readJson(join(d.home, "requests", `${safeName(a.id)}.json`));
     if (req && Number.isFinite(req.at)) {
       try { renameSync(join(d.home, "requests", `${safeName(a.id)}.json`), join(d.home, "requests", `${safeName(a.id)}.used`)); } catch {}

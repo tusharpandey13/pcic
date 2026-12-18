@@ -7,10 +7,11 @@ import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, writeFileSync, appendFileSync } from "node:fs";
 import { join } from "node:path";
 import { scan, usageSince } from "../server/transcript.mjs";
-import { readLineageLog, writeSelfRequest } from "../server/lineage.js";
+import { G12_DEFAULTS, effectsVerdict, readLineageLog, writeSelfRequest } from "../server/lineage.js";
+import { G12_NOTICE } from "../server/types.js";
 import type { Snap } from "../server/send.js";
 import { MIN, cli, historyOf, rig, writeConfig, type Rig } from "./harness.js";
-import { LINEAGE, REQUEST, SEED, SHOW, fakeTools } from "./fixtures/ens-g12.js";
+import { EFFECT, LINEAGE, REQUEST, SEED, SEED_MAX_BYTES, SHOW, fakeTools } from "./fixtures/ens-g12.js";
 
 const ID = "agt_0001"; // the harness env's PASEO_AGENT_ID, so `pcic compact-me` names this agent
 type Tools = ReturnType<typeof fakeTools>;
@@ -213,6 +214,7 @@ test("T70 guard refusals: pending permission inside the window, background work,
   assert.ok(ev(run).includes("g12_refused:not_idle")); assert.equal(texts(run).includes("/clear"), false); run.r.cleanup();
 
   const fx = await g12rig({ g12: { tokens: 100000 }, effects: "stub" });
+  fx.tools.set("effects.fail", "1"); // awt list effects fails: the answer is unknown, which blocks
   await fx.r.turn(ID); handoff(fx, "abc"); await fx.r.turn(ID); await sweep(fx); await sweep(fx);
   assert.equal(ev(fx).filter((x) => x === "g12_refused:effect_unknown").length, 1); assert.equal(texts(fx).includes("/clear"), false);
   assert.equal(existsSync(fx.alarms), false);
@@ -284,4 +286,52 @@ test("T74 parking from lost instances; lifted only after the ledger showed the p
   g.tools.set("show.json", SHOW()); await g.r.turn(ID);
   assert.equal(stateOf(g).parked, false); assert.equal(stateOf(g).streak, 0); assert.ok(ev(g).includes("g12_unparked"));
   g.r.cleanup();
+});
+
+// ---- final ens and awt shapes -----------------------------------------------------------------------
+test("T75 effectsVerdict: begun blocks, unknown blocks, planned/sent/dropped do not, anything unreadable is unknown", () => {
+  assert.equal(effectsVerdict([]), "none");
+  assert.equal(effectsVerdict([EFFECT("planned"), EFFECT("sent"), EFFECT("dropped")]), "none");
+  assert.equal(effectsVerdict([EFFECT("sent"), EFFECT("begun")]), "begun");
+  assert.equal(effectsVerdict([EFFECT("unknown"), EFFECT("sent")]), "unknown");
+  assert.equal(effectsVerdict([EFFECT("unknown"), EFFECT("begun")]), "begun");
+  assert.equal(effectsVerdict(null), "unknown"); assert.equal(effectsVerdict({}), "unknown"); assert.equal(effectsVerdict([{ id: "x" }]), "unknown");
+});
+
+test("T76 the awt in-flight guard runs `awt list effects --json` with AWT_DIR set: begun and unknown block the clear, sent lets it through", async () => {
+  const run = async (rows: unknown, fail = false) => {
+    const g = await g12rig({ g12: { tokens: 100000 }, effects: "stub" });
+    g.tools.set("effects.json", rows); if (fail) g.tools.set("effects.fail", "1");
+    await g.r.turn(ID); handoff(g, "abc"); await g.r.turn(ID); await sweep(g);
+    return g;
+  };
+  const begun = await run([EFFECT("begun")]);
+  assert.ok(ev(begun).includes("g12_refused:effect_begun")); assert.equal(texts(begun).includes("/clear"), false);
+  assert.ok(calls(begun).includes("awt list effects --json")); assert.ok(calls(begun).includes(`awtdir=${join(begun.r.t.dir, "awt")}`));
+  begun.r.cleanup();
+  const unk = await run([EFFECT("unknown")]);
+  assert.ok(ev(unk).includes("g12_refused:effect_unknown")); assert.equal(texts(unk).includes("/clear"), false); unk.r.cleanup();
+  const bad = await run([], true);
+  assert.ok(ev(bad).includes("g12_refused:effect_unknown")); assert.equal(texts(bad).includes("/clear"), false); bad.r.cleanup();
+  const ok = await run([EFFECT("sent"), EFFECT("planned")]);
+  assert.ok(texts(ok).includes("/clear")); ok.r.cleanup();
+});
+
+test("T77 final ens shapes: show with instance ids, requests with traits and a --since cursor (never acts twice), seed cap 98304", async () => {
+  const g = await g12rig();
+  g.tools.set("show.json", SHOW({ config: { tokens: 1e9 }, instances: { last: `${LINEAGE}#2`, open: [`${LINEAGE}#2`] } }));
+  g.tools.set("requests.json", [REQUEST(41, "respawn", { traits: "none" })]);
+  await g.r.turn(ID);
+  assert.equal(stateOf(g).fired.line, 41); assert.equal(stateOf(g).reqSince, 41);
+  g.tools.set("requests.json", [REQUEST(41, "respawn"), REQUEST(44, "kill")]); await g.r.turn(ID);
+  assert.ok(calls(g).includes("ens lineage requests --since 41 --json"));
+  assert.deepEqual(stateOf(g).acted, [41, 44]);
+  assert.equal(G12_DEFAULTS.seed_cap_bytes, SEED_MAX_BYTES);
+  g.r.cleanup();
+});
+
+test("T78 the notice and AGENTS.md name pcic compact-me as the one request path, and no awt_compact_me tool", () => {
+  assert.match(G12_NOTICE, /pcic compact-me/); assert.doesNotMatch(G12_NOTICE, /awt_compact_me/);
+  const agents = readFileSync(join(import.meta.dirname, "..", "AGENTS.md"), "utf8");
+  assert.match(agents, /pcic compact-me/); assert.doesNotMatch(agents, /awt_compact_me/);
 });
