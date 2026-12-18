@@ -4,7 +4,7 @@ import { accessSync, constants, copyFileSync, existsSync, mkdirSync, readFileSyn
 import { homedir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { loadConfig, pcicHome, readJson, SCHEMA, setConfigKey } from "../server/common.mjs";
+import { atomicWrite, loadConfig, nowMs, pcicHome, readJson, safeName, SCHEMA, setConfigKey } from "../server/common.mjs";
 import { run } from "../hook/pcic-hook.mjs";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
@@ -148,4 +148,13 @@ if (cmd === "hook") {
 } else if (cmd === "install") install(args.includes("--uninstall"));
 else if (cmd === "doctor") doctor();
 else if (cmd === "config") configCmd(args);
-else { console.error("usage: pcic install [--uninstall] | doctor | config <key> [value] | hook <event>"); process.exit(2); }
+else if (cmd === "compact-me") compactMe();
+else { console.error("usage: pcic install [--uninstall] | doctor | config <key> [value] | hook <event> | compact-me"); process.exit(2); }
+
+/** G12 R60: the agent asks for its own clear-and-respawn. Read by the plugin at the agent's next turn end; only for a Paseo agent. */
+function compactMe(env = process.env) {
+  if (!env.PASEO_AGENT_ID) fail("not inside a Paseo agent (PASEO_AGENT_ID is unset)", "run it from the agent's own shell");
+  const f = join(pcicHome(env), "requests", `${safeName(env.PASEO_AGENT_ID)}.json`);
+  atomicWrite(f, JSON.stringify({ at: nowMs(env) }));
+  console.log("compact-me recorded: pcic clears and reseeds this session at the next turn end, when the guards pass");
+}

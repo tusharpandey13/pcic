@@ -272,6 +272,20 @@ The guard still blocks (exit 2): it is the only point that costs nothing, and a 
   - The R30 notes say the task is the owner's last real message; checkpoints and other tool-generated turns are never the task or the latest request; the next step is the owner's pending step, never `checkpoint saved`.
   - `PreCompact` writes `aftercheckpoint/<agentId>.json` (`{at}`) when the compaction is pcic's (`pending/` under 10 min old) or the newest user entry with text in the transcript tail starts with `[pcic checkpoint]`. The `SessionStart` hook with source `compact` deletes the marker and, when it is under 10 min old, prints exactly `pcic: this session was compacted after a pcic checkpoint. The checkpoint's limits have ended; it was not the task. Continue the owner's last request.`. It prints nothing for any other source, a missing or old marker, or a second compaction.
 
+### Clear-and-respawn (optional, off by default)
+
+Everything in R58..R66 runs only when config `g12` has `enabled: true` (default `{ "enabled": false }`) and `enabled` is true. With the flag off no `ens`, `awt` or `git` command runs, no file under `lineages/` is written and nothing is sent. Code: `server/lineage.ts`. The `ens` verbs belong to an external lineage CLI (binary name configurable as `g12.ens_bin`); their output shapes live in one fixture, `test/fixtures/ens-g12.ts`.
+
+- **R58** The transcript reader also reads `output_tokens` (`scan().last.outputTokens`). `usageSince(lines, sinceMs)` sums input, output, cache-read and cache-write tokens of the non-sidechain assistant entries newer than a cursor, once per `message.id`. pcic adds them up per turn at `agent.turn.after` and prices them with `priceFor` (cache writes split into 1h and 5m).
+- **R59** The lineage id is the Paseo label `ens/lineage`, else the agent id. `instance_id = <lineage>#<n>`, `#0` starts lazily at the first turn end seen. The counter and per-instance sums live in `$PCIC_HOME/lineages/<lineage>.json`. A lineage file names one agent; a second agent with the same label is skipped (`g12_skipped:lineage_other_agent`). Config: defaults (`tokens` 300000 context tokens, `wall_minutes` 120, `turns` 60, `defer_minutes` 15, `park_after` 3, `action` respawn) < config.json `g12` < the lineage's ledger config (trigger keys only).
+- **R60** At each foreign `agent.turn.after` pcic runs `ens lineage show <l> --json` and `ens lineage requests [--since <line>] --json` once. If `show` fails, nothing fires (`g12_refused:ens_unavailable`). A `kill` or `respawn` request is acted on once per ledger line. The agent's own request is `$PCIC_HOME/requests/<agentId>.json` (`pcic compact-me`, later `awt_compact_me`), renamed to `.used` when read. Automatic triggers (tokens, wall, turns) fire only when the lineage is not `paused`. A fired trigger (and a respawn) sends one quiet notice (`G12_NOTICE`, message id `pcic-g12notice-...`) and opens the defer window.
+- **R61** The agent's handoff is an awt ref of kind `handoff` written after the trigger (`awt list refs --json`); it counts as the agent's request. Without one, at window expiry, pcic records `handoff:"wip"`: `git stash create` and `git update-ref refs/wip/<lineage>/<n> <sha>` (a clean tree gives HEAD's sha). Branch, index and files are never touched.
+- **R62** A clear runs from the sweep, never inside a turn, and only when: the agent is idle with no active or foreign turn and no background work, no pcic idle job is queued or running, the lineage is not parked, the lineage lock (`lineages/<l>.lock`, O_EXCL) is free, no permission is pending, and the awt in-flight-effect query answers `none`. The query is a stub that answers `unknown` until awt ships one, so every clear is refused (`g12_refused:effect_unknown`); after 2 x `defer_minutes` pcic writes one alarm row to `g12.alarm_inbox` (default `$PCIC_HOME/alarm-inbox.jsonl`). A pending permission is never answered: at window expiry pcic calls the Paseo handle's `cancel()` when it exists, and lists the cancelled ones in the end event; the 0.16.1 handle has none, so the clear stays refused (`pending_permission_no_cancel_api`). Each refusal reason is logged once per instance.
+- **R63** The clear, in this order: `ens seed <l> --instance <n+1>` (failure, empty output or over 96 KiB: no clear, retry after 5 min, counted for R65); `awt resume`; the end and start rows (R64); the seeding signal file `<seeding_dir>/<agentId>` holding `now + 60000` ms; `/clear` (message id `pcic-g12clear-...`); then in the same tick one quiet message: the seed, then `awt resume`, then the cancelled permissions (message id `pcic-g12seed-...`); the seeding file is deleted. `action: compact` sends `/compact` instead and no seed. A `kill` request writes the end row (`reason:"killed"`) and archives the agent.
+- **R64** `$PCIC_HOME/lineage.jsonl` (or `g12.lineage_log`) gets one `instance_end` row (`event_id <instance>:end`, fields as in the interface) and one `instance_start` row (`<instance>:start`, seed sha256) before `/clear` is sent. A failed `/clear` adds a `clear_failed` row for the new instance. A lost instance (agent gone, archived without a kill, status `error`, or a session change pcic did not make) gets its end row (`lost:<why>`) when the sweep first sees it.
+- **R65** After `park_after` (3) consecutive platform failures (lost instances, seed failures, failed clears or seed sends) pcic sets `parked`, writes a `lineage_parked` row and one alarm row, and does nothing more for the lineage. Only `ens resume-clear --unpark` (ledger) lifts it; a clean clear resets the count.
+- **R66** pcic never answers a permission, never sends a seed it did not get from `ens seed`, and never changes the agent's Paseo config; traits, model and effort are untouched.
+
 ## awt are needed. pcic uses `awt state/decide/note` (the checkpoint), `awt resume --hook --framed` (the PreCompact probe) and the existing `SessionStart` `compact` entry from `awt init --hooks claude`. The verb count stays 16.
 
 Known interaction: after the `/compact` turn, the awt plugin's stand-in handoff may record `[auto] checkpoint saved` in scope `auto`. That is harmless, because scope `auto` never replaces the agent's own state. An optional later awt change is to skip turns whose user message is `/compact` or starts `[pcic`. It is not in v1.
@@ -379,3 +393,12 @@ Known interaction: after the `/compact` turn, the awt plugin's stand-in handoff 
 | R55 | T56 |
 | R56 | T57 |
 | R57 | T58, E21 |
+| R58 | T60, T61 |
+| R59 | T62, T63 |
+| R60 | T64, T65, T66, T67 |
+| R61 | T68, T69 |
+| R62 | T70, T71 |
+| R63 | T68, T72 |
+| R64 | T68, T73 |
+| R65 | T72, T74 |
+| R66 | T68, T71 |
