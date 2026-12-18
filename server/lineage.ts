@@ -122,8 +122,19 @@ export function makeG12(d: G12Deps) {
   };
 
   // ---- R60: triggers, polled once per turn end -------------------------------------------------------
-  async function afterTurn(a: AgentView, snap: Snap | null): Promise<void> {
-    if (!on() || busy.has(a.id)) return;
+  // A turn end and a sweep never interleave on one agent: each reads, changes and writes the lineage file in turn.
+  const chains = new Map<string, Promise<void>>();
+  function serial(id: string, fn: () => Promise<void>): Promise<void> {
+    const p = (chains.get(id) ?? Promise.resolve()).then(fn);
+    const tail = p.catch(() => {});
+    chains.set(id, tail);
+    void tail.then(() => { if (chains.get(id) === tail) chains.delete(id); });
+    return p;
+  }
+  // a turn end that arrives during pcic's own /clear (busy) returns at once, so the clear never waits on itself
+  const afterTurn = (a: AgentView, snap: Snap | null): Promise<void> => (!on() || busy.has(a.id) ? Promise.resolve() : serial(a.id, () => turnEnd(a, snap)));
+  async function turnEnd(a: AgentView, snap: Snap | null): Promise<void> {
+    if (busy.has(a.id)) return;
     const lineage = lineageOf(a);
     const t = d.now();
     let st = load(lineage);
@@ -316,25 +327,27 @@ export function makeG12(d: G12Deps) {
     if (!on() || !d.paseo()) return;
     for (const a of agents) {
       if (busy.has(a.id)) continue;
-      const st = load(lineageOf(a));
-      if (!st || st.agentId !== a.id || st.killed) continue;
-      try {
-        if (await lost(a, st)) { save(st); continue; }
-        const f = st.fired;
-        if (!f || st.parked) continue;
-        const t = d.now();
-        if (f.retryAt && t < f.retryAt) continue;
-        const expired = t >= f.deadline;
-        let handoff: string | null = null;
-        const rec = d.store.session(a.id);
-        if (f.reason !== "killed") handoff = await handoffSince(rec?.awtDir ?? null, f.at);
-        const asked = f.by === "self" || (st.selfAt !== null && st.selfAt >= f.at) || handoff !== null;
-        if (!asked && !expired && f.reason !== "killed") continue;
-        if (f.reason !== "respawn" && f.reason !== "killed") f.by = asked ? "self" : "pcic-forced";
-        await clear(a, st, f, handoff, expired);
-        save(st);
-      } catch { d.log("pcic: g12 tick failed"); }
+      try { await serial(a.id, () => tickOne(a)); } catch { d.log("pcic: g12 tick failed"); }
     }
+  }
+  async function tickOne(a: AgentView): Promise<void> {
+    if (busy.has(a.id)) return;
+    const st = load(lineageOf(a));
+    if (!st || st.agentId !== a.id || st.killed) return;
+    if (await lost(a, st)) { save(st); return; }
+    const f = st.fired;
+    if (!f || st.parked) { save(st); return; }
+    const t = d.now();
+    if (f.retryAt && t < f.retryAt) return;
+    const expired = t >= f.deadline;
+    let handoff: string | null = null;
+    const rec = d.store.session(a.id);
+    if (f.reason !== "killed") handoff = await handoffSince(rec?.awtDir ?? null, f.at);
+    const asked = f.by === "self" || (st.selfAt !== null && st.selfAt >= f.at) || handoff !== null;
+    if (!asked && !expired && f.reason !== "killed") return;
+    if (f.reason !== "respawn" && f.reason !== "killed") f.by = asked ? "self" : "pcic-forced";
+    await clear(a, st, f, handoff, expired);
+    save(st);
   }
 
   /** R64: an instance that ended without a clean end gets its end event when first seen; it counts toward parking (R65). */
@@ -354,6 +367,7 @@ export function makeG12(d: G12Deps) {
     const rec = d.store.session(a.id);
     Object.assign(st, fresh(st.lineage, a.id, st.n + 1, d.now(), st.traitSet), { streak: st.streak, reqSince: st.reqSince, acted: st.acted, parked: st.parked, alerted: st.alerted, session: gone ? null : rec?.sessionId ?? null, lostWhy: why });
     failed(st, why);
+    if (gone) st.killed = true; // an archived or vanished agent starts no further instance
     return gone;
   }
 

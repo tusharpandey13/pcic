@@ -8,6 +8,7 @@ pcic compacts idle Claude Code agents that Paseo launches, while their prompt ca
 - After a compaction, the summary and the framed awt record are context only. They are not a user request: take no action until the owner writes, then continue the owner's last real request (not the checkpoint). A line `pcic: this session was compacted after a pcic checkpoint...` confirms the checkpoint is over.
 - If your owner's prompt is blocked with "pcic: this agent's prompt cache has likely expired", it is the owner's choice, not yours: they pick on the card in the Paseo app (resume, compact first, or continue from a checkpoint) or resend, `/compact` or `/clear` by hand. pcic sends their prompt for them after the pick. Do nothing and do not answer the card; if they ask, point them to `node bin/pcic.mjs config coldChoice ask|resume|checkpoint`.
 - To exclude an agent from pcic, set the Paseo label `pcic=off` when creating it.
+- G12 (only when config `g12.enabled` is true; off by default): a message starting `[pcic g12]` means your lineage reached a limit. At your next task boundary commit, run `awt state`, then `awt ref --kind handoff --title handoff <sha or path>`; that ref is your request. pcic then clears the session and sends a fresh start prompt built by `ens seed`, followed by your awt record. `pcic compact-me` asks for the same without a notice. pcic never answers a permission.
 
 ## Install and operate (for a person or an agent acting for them)
 
