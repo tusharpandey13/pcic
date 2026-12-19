@@ -7,7 +7,7 @@ import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, writeFileSync, appendFileSync } from "node:fs";
 import { join } from "node:path";
 import { scan, usageSince } from "../server/transcript.mjs";
-import { G12_DEFAULTS, effectsVerdict, readLineageLog, writeSelfRequest } from "../server/lineage.js";
+import { G12_DEFAULTS, effectsVerdict, isEnsLineage, lineageOf, readLineageLog, writeSelfRequest } from "../server/lineage.js";
 import { G12_NOTICE } from "../server/types.js";
 import type { Snap } from "../server/send.js";
 import { MIN, cli, historyOf, rig, writeConfig, type Rig } from "./harness.js";
@@ -334,4 +334,40 @@ test("T78 the notice and AGENTS.md name pcic compact-me as the one request path,
   assert.match(G12_NOTICE, /pcic compact-me/); assert.doesNotMatch(G12_NOTICE, /awt_compact_me/);
   const agents = readFileSync(join(import.meta.dirname, "..", "AGENTS.md"), "utf8");
   assert.match(agents, /pcic compact-me/); assert.doesNotMatch(agents, /awt_compact_me/);
+});
+
+// ---- G12.T3: lineage ids in ens's accepted form (task/run) -------------------------------------------------
+test("T79 lineageOf: ens/lineage label, then ens.task when already task/run, then ens.task + / + ens.run, else the agent id", () => {
+  assert.equal(lineageOf({ id: "a1", labels: { "ens/lineage": "G12.T3/r1", "ens.task": "X/y", "ens.run": "r9" } }), "G12.T3/r1");
+  assert.equal(lineageOf({ id: "a1", labels: { "ens.task": "G12.T3/r1", "ens.run": "r9" } }), "G12.T3/r1");
+  assert.equal(lineageOf({ id: "a1", labels: { "ens.task": "G12.T3", "ens.run": "r2" } }), "G12.T3/r2");
+  assert.equal(lineageOf({ id: "a1", labels: { "ens.task": "G12.T3" } }), "a1");
+  assert.equal(lineageOf({ id: "a1", labels: {} }), "a1"); assert.equal(lineageOf({ id: "a1" }), "a1");
+  for (const ok of ["G12.T3/r1", "a.b/c-d"]) assert.equal(isEnsLineage(ok), true, ok);
+  for (const bad of ["G12.D-r2", "a1", "a/b/c", "a/", "/b", "a#1/b", "a b/c", ""]) assert.equal(isEnsLineage(bad), false, bad);
+});
+
+test("T80 ens.task + ens.run labels name the lineage and the state file", async () => {
+  const g = await g12rig({ label: false });
+  g.r.paseo.add("agt_4", { labels: { "ens.task": "G12.T3", "ens.run": "r1" } }); await g.r.turn("agt_4");
+  const st = stateOf(g, "G12.T3/r1"); assert.equal(st.lineage, "G12.T3/r1"); assert.equal(st.agentId, "agt_4");
+  assert.ok(calls(g).includes("ens lineage show G12.T3/r1 --json"));
+  g.r.cleanup();
+});
+
+test("T81 non-ens lineage (agent id, dash form G12.D-r2, bad form): tracked locally, no lineage.jsonl rows, one log line per agent", async () => {
+  const g = await g12rig({ label: false });
+  const cases: [string, Record<string, string>][] = [["agt_5", {}], ["agt_6", { "ens.task": "G12.D-r2" }], ["agt_7", { "ens/lineage": "no-slash" }], ["agt_8", { "ens.task": "a/b/c" }]];
+  for (const [id, labels] of cases) {
+    g.r.paseo.add(id, { labels });
+    await g.r.turn(id); await g.r.turn(id);
+    await g.r.call("agent.archive.after", { agent: { id } }); // would write an instance_end row
+    const st = stateOf(g, lineageOf({ id, labels })); assert.ok(st, id); assert.equal(st.agentId, id);
+    assert.equal(g.r.logs.filter((l) => l.includes("not task/run") && l.includes(lineageOf({ id, labels }))).length, 1, `one log line for ${id}`);
+  }
+  assert.equal(existsSync(g.log), false, "no rows for any non-ens lineage");
+  g.r.paseo.add("agt_9", { labels: { "ens.task": "G12.T3", "ens.run": "r1" } }); await g.r.turn("agt_9");
+  await g.r.call("agent.archive.after", { agent: { id: "agt_9" } });
+  assert.equal(readLineageLog(g.log).length, 1, "an ens lineage still writes its row");
+  g.r.cleanup();
 });

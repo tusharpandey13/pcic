@@ -64,7 +64,18 @@ export interface G12Deps {
 interface Run { code: number; out: string }
 interface AgentView { id: string; cwd: string; labels: Record<string, string>; job: unknown; state: string; turnStart: number | null }
 
-export const lineageOf = (a: { id: string; labels?: Record<string, string> }): string => (a.labels?.[LINEAGE_LABEL] || a.id);
+/** The form ens accepts for a lineage id: task/run (e.g. G12.T3/r1). Anything else is tracked locally but never written to lineage.jsonl. */
+export const ENS_LINEAGE = /^[^/#\s]+\/[^/#\s]+$/;
+export const isEnsLineage = (l: string): boolean => ENS_LINEAGE.test(l);
+/** Order: label ens/lineage; label ens.task when already task/run; ens.task + "/" + ens.run; else the agent id (non-ens). */
+export const lineageOf = (a: { id: string; labels?: Record<string, string> }): string => {
+  const l = a.labels ?? {};
+  if (l[LINEAGE_LABEL]) return l[LINEAGE_LABEL];
+  const task = l["ens.task"];
+  if (task && isEnsLineage(task)) return task;
+  if (task && l["ens.run"]) return `${task}/${l["ens.run"]}`;
+  return a.id;
+};
 export const instanceId = (lineage: string, n: number) => `${lineage}#${n}`;
 const refName = (lineage: string, n: number) => `refs/wip/${lineage.replace(/[^A-Za-z0-9._/-]/g, "_").replace(/\.\.+/g, "_").replace(/\/+$/, "")}/${n}`;
 const sha256 = (s: string) => createHash("sha256").update(s).digest("hex");
@@ -99,7 +110,13 @@ export function makeG12(d: G12Deps) {
     lineage, agentId, n, start: t, turns: 0, cursor: t, session: null, traitSet, tokens: { input: 0, output: 0, cache_read: 0, cache_write: 0 }, cost: 0, contextTokens: null,
     fired: null, selfAt: null, streak: 0, parked: false, reqSince: null, acted: [], alerted: [], refused: [],
   });
-  const row = (ev: Record<string, unknown>) => { const f = logPath(); mkdirSync(dirname(f), { recursive: true }); appendFileSync(f, JSON.stringify({ v: 3, ...ev }) + "\n"); };
+  // A lineage that is not task/run is non-ens: ens-ingest would skip its rows, so none are written; one log line per agent.
+  const nonEns = new Set<string>();
+  const noteNonEns = (agent: string, lid: string) => { if (!nonEns.has(agent)) { nonEns.add(agent); d.log(`pcic: g12 lineage ${lid} is not task/run: tracked locally, no lineage rows`); } };
+  const row = (ev: Record<string, unknown>) => {
+    const lid = String(ev.lineage_id ?? "");
+    if (!isEnsLineage(lid)) { noteNonEns(String(ev.agent_id ?? lid), lid); return; }
+    const f = logPath(); mkdirSync(dirname(f), { recursive: true }); appendFileSync(f, JSON.stringify({ v: 3, ...ev }) + "\n"); };
   const hist = (agent: string, event: string, reason?: string) => d.store.hist({ agent, event, reason });
   const alarm = (st: LineageState, key: string, text: string) => {
     if (st.alerted.includes(key)) return;
@@ -152,6 +169,7 @@ export function makeG12(d: G12Deps) {
   async function turnEnd(a: AgentView, snap: Snap | null): Promise<void> {
     if (busy.has(a.id)) return;
     const lineage = lineageOf(a);
+    if (!isEnsLineage(lineage)) noteNonEns(a.id, lineage);
     const t = d.now();
     let st = load(lineage);
     if (!st) st = fresh(lineage, a.id, 0, t); // #0 is written lazily on the first event
