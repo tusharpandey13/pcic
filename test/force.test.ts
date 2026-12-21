@@ -15,6 +15,7 @@ const BACKEND = { "ens.role": "backend", ...PARENT };
 const OBSERVER = { "ens-observe.role": "backend", ...PARENT };
 const WORKER = { "ens.task": "G1.T1/r1", ...PARENT };
 const DUE = 3300_000;
+const sentOf = (r: Rig) => r.paseo.sent as { id: string; text: string; opts?: Record<string, unknown> }[]; // a helper, so an earlier deepEqual(sent, []) does not narrow the type to never
 const texts = (r: Rig) => r.paseo.sent.map((s) => s.text);
 const used = (n: number, bg = 0) => ({ lastUsage: { contextWindowUsedTokens: n }, backgroundWork: { count: bg } });
 const clog = (r: Rig): any[] => { try { return readFileSync(join(r.t.dir, "compactions.log"), "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l)); } catch { return []; } };
@@ -72,7 +73,7 @@ test("L1 soft line: nothing at the turn end, the compaction runs after a quiet s
   await r.clock.advance(30_000); await r.sweep(); await r.run(); assert.deepEqual(r.paseo.sent, [], "inside the boundary wait");
   await r.clock.advance(31_000); await r.sweep(); await r.run();
   assert.deepEqual(texts(r), [RECORDS_TEXT, KEEP]);
-  assert.equal(r.paseo.sent[0].opts?.sourceAgentId, undefined);
+  assert.equal(sentOf(r)[0].opts?.sourceAgentId, undefined);
   const ev = historyOf(r.t).filter((h) => h.agent === "be").map((h) => h.reason ? `${h.event}:${h.reason}` : h.event); assert.deepEqual(ev, ["checkpoint_ok", "compacted"]);
   const h = historyOf(r.t).find((x) => x.event === "compacted"); assert.equal(h.trigger, "soft");
   r.cleanup();
@@ -92,8 +93,8 @@ test("L1 below the soft line nothing is forced; a coordinator by children, but n
   r.paseo.add("top", { ...used(260000) });
   await idleAgent(r, "kid", { labels: { "paseo.parent-agent-id": "top" }, ...used(50000) });
   await r.turn("top"); await r.run();
-  assert.equal(r.paseo.sent.filter((s) => s.id === "top").length, 2, "top has a child, so it is a coordinator");
-  assert.equal(r.paseo.sent.filter((s) => s.id === "plain").length, 0);
+  assert.equal(sentOf(r).filter((s) => s.id === "top").length, 2, "top has a child, so it is a coordinator");
+  assert.equal(sentOf(r).filter((s) => s.id === "plain").length, 0);
   r.cleanup();
 });
 test("L1 guards: a pending permission or a running turn holds both lines until it clears; a worker is skipped; forceCompact false disables it", async () => {
