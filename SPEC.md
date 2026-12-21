@@ -98,7 +98,13 @@ One JSON file, `$PCIC_HOME/config.json`. The plugin rereads it when its mtime ch
 | `checkpoint` | `"awt"` | `"awt"`: checkpoint turn only for agents with an awt record. `"off"`: compact only |
 | `precompact` | `true` | Print summary instructions from `PreCompact` |
 | `precompactExtra` | `""` | Text appended to the instructions (owner's own wording; the tests use it for a marker token) |
-| `includeSubagents` | `false` | Also compact agents that have a Paseo parent |
+| `includeSubagents` | `false` | Also compact agents that have a Paseo parent and no coordinator role (R58) |
+| `forceCompact` | `true` | Size-triggered compaction of coordinators (R60) |
+| `softTokens` / `hardTokens` | `150000` / `200000` | Soft line (at a task boundary) and hard line (at the next turn end) |
+| `boundarySeconds` | `60` | Quiet stretch that makes a task boundary (R60) |
+| `forceCooldownTurns` / `forceCooldownMinutes` | `20` / `30` | No second forced compaction before both have passed (R61) |
+| `keepList` | the five-point keep list | The `/compact` instruction of a forced compaction (R61) |
+| `compactionsLog` | the Sentinel shared dir's `compactions.log` | The observer's one-line-per-compaction log (R63) |
 | `exclude` | `[]` | Agent ids or cwd prefixes never handled |
 | `maxConcurrent` | `2` | Jobs in flight at once |
 | `staggerSeconds` | `15` | Minimum gap between job starts |
@@ -125,7 +131,7 @@ One JSON file, `$PCIC_HOME/config.json`. The plugin rereads it when its mtime ch
 | `compact` | Re-check passed, `/compact` sent | `done(compacted \| compact_unverified \| compact_failed)`; `done(aborted_user)` |
 | `done(result)` / `skipped(reason)` | terminal for this anchor | `active` at the next foreign turn |
 
-Skip reasons: `late`, `small`, `unknown_context`, `not_idle`, `background_work`, `subagent`, `opted_out`, `excluded`, `paused`, `rate_cap`, `ttl_5m`, `claimed`, `disabled`.
+Skip reasons: `late`, `small`, `unknown_context`, `not_idle`, `background_work`, `subagent`, `worker`, `cooldown`, `opted_out`, `excluded`, `paused`, `rate_cap`, `ttl_5m`, `claimed`, `disabled`.
 
 ## Rules
 
@@ -271,6 +277,12 @@ The guard still blocks (exit 2): it is the only point that costs nothing, and a 
   - R14 scopes the checkpoint to its own turn ("for this turn only ... not a new task and does not change the task").
   - The R30 notes say the task is the owner's last real message; checkpoints and other tool-generated turns are never the task or the latest request; the next step is the owner's pending step, never `checkpoint saved`.
   - `PreCompact` writes `aftercheckpoint/<agentId>.json` (`{at}`) when the compaction is pcic's (`pending/` under 10 min old) or the newest user entry with text in the transcript tail starts with `[pcic checkpoint]`. The `SessionStart` hook with source `compact` deletes the marker and, when it is under 10 min old, prints exactly `pcic: this session was compacted after a pcic checkpoint. The checkpoint's limits have ended; it was not the task. Continue the owner's last request.`. It prints nothing for any other source, a missing or old marker, or a second compaction.
+- **R58** (cost plan levers 1 and 3) Who is handled. R10's `no Paseo parent` rule is replaced by a role rule: an agent is a **coordinator** when any label whose key is `role` or ends in `.role` (`ens.role`, `ens-observe.role`) has the value `lead`, `backend` or `observer`; it is also one when it has no role and no task label and some tracked agent has it as parent. A coordinator is handled although it has a Paseo parent: leads, backends and the observer are all spawned by another agent, so the parent rule skipped every one of them (`subagent`, 126 times in the history) and idle compaction never fired. A **worker** (a `*.role` value `worker`, or an `ens.task` label without a coordinator role) is never handled, with or without a parent (skip reason `worker`): it is short-lived. Any other agent with a parent is still skipped as `subagent` unless `includeSubagents`. An agent with no parent and no role is handled as before (the top leader).
+- **R59** Background work (`backgroundWork.count` above zero) no longer makes a coordinator busy: its jobs are not part of the context and their notices arrive after a compaction. It still blocks other agents' idle compaction (R10) and it blocks the **soft** line (R60) of a coordinator. The idle path (55 min) and the **hard** line proceed. The count is written with each compaction (`bg` in the history, `background` in the observer log). Foreground wait = `activeTurn` or a pending permission, both still `not_idle`.
+- **R60** Size-triggered compaction of coordinators (`forceCompact`, default on). At the end of each foreign turn pcic reads the context size (`lastUsage.contextWindowUsedTokens`, else the session record). At or above `hardTokens` (200000) it compacts at that turn end; at or above `softTokens` (150000) it compacts at the next **task boundary**. Both go through the R10 guards (`status` idle, no active turn, no pending permission; `not_idle` keeps the request and the next sweep retries). A task boundary is a quiet stretch of `boundarySeconds` (60) after a turn end with no new turn and no background work: a chain of turns in one task keeps resetting it, so the compaction does not land in the middle of one. A new turn cancels the pending request; the size is judged again at its end. `minContextTokens` (100000) stays the floor for the idle path and never lets a warm agent be compacted early: the idle path still needs `idleSeconds` (55 min) of quiet. The forced path does not use the cache deadline (R9), `ttl_5m` or `late`.
+- **R61** A forced compaction is two turns, never retried: first a maintenance turn that starts with `[pcic checkpoint]` and asks the agent to write any unrecorded decision, promise or state into its records (ledger, notes, result or state files) and reply `records saved`; then `/compact <keepList>`. `keepList` (config, default text in `server/common.mjs`) is the five-point keep list of the cost plan (who I am; open work with agent ids and watch, expect, Sentinel and schedule ids; open owner questions and promises; decisions since the last record with their path or commit; paths of state files) and what to drop. The claim (R11) is per anchor, so one job per quiet period. Cooldown: after a forced compaction the same agent gets no second one until `forceCooldownTurns` (20) foreign turns and `forceCooldownMinutes` (30) have both passed (one `skipped(cooldown)` is written per window), so a big reread cannot loop. An owner's `/compact` row that carries text after `/compact` is recognised as pcic's own turn (R16) by its id.
+- **R62** `compact-coordinators` (for a planned Paseo restart; the runbook calls it first). Plugin RPC `pcic.compactCoordinators {}` answers `{compacted: [id], skipped: [{id, reason}]}`; CLI `pcic compact-coordinators [--wait SECS]` leaves `requests/compact-coordinators.<id>.json` in the pcic home, the plugin's next sweep takes it, runs it in the background and writes `<name>.done.json` with the same answer; `--wait` prints it. It compacts every tracked coordinator that is idle and at or above `minContextTokens`, `maxConcurrent` at a time, ignoring background work and the cooldown, with the same two turns as R61. Its log trigger is `manual`.
+- **R63** The observer log. Each compaction (idle, soft, hard, or a planned `manual` one) appends one JSON line to `compactionsLog` (default `.../sentinel/shared/compactions.log`): `{ts, agent, before_tokens, after_tokens: null, trigger: "soft"|"hard"|"idle"|"manual", background}`. `after_tokens` is the context at the next foreign turn end, so a second line `{ts, agent, kind: "after", after_tokens}` follows once. A drop of 40 percent or more between two foreign turn ends with no pcic job in between is written as `trigger: "manual"` with both sizes (the owner's own `/compact`; heuristic). A failed write is logged once per message and changes nothing. Each compaction also writes one pcic log line with the trigger and the sizes, and the history event gets `trigger` and `bg`.
 
 ## awt are needed. pcic uses `awt state/decide/note` (the checkpoint), `awt resume --hook --framed` (the PreCompact probe) and the existing `SessionStart` `compact` entry from `awt init --hooks claude`. The verb count stays 16.
 
@@ -379,3 +391,9 @@ Known interaction: after the `/compact` turn, the awt plugin's stand-in handoff 
 | R55 | T56 |
 | R56 | T57 |
 | R57 | T58, E21 |
+| R58 | F1 |
+| R59 | F1 |
+| R60 | F1 |
+| R61 | F1 |
+| R62 | F1 |
+| R63 | F1 |

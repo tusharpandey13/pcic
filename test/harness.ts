@@ -165,7 +165,7 @@ export interface RigOpts { cfg?: Record<string, unknown>; env?: Record<string, s
 export function rig(o: RigOpts = {}): Rig {
   const t = tmp(o.env);
   mkdirSync(t.home, { recursive: true });
-  writeConfig(t, { staggerSeconds: 0, minContextTokens: 100000, ...o.cfg });
+  writeConfig(t, { staggerSeconds: 0, minContextTokens: 100000, compactionsLog: join(t.dir, "compactions.log"), ...o.cfg });
   const clock = new Clock();
   const logs: string[] = [];
   let self: Rig | null = null;
@@ -178,7 +178,7 @@ export function rig(o: RigOpts = {}): Rig {
     // Mirrors Paseo: a pcic send starts a turn (turn.before), and the turn ends when the caller waits (turn.after).
     paseo.onSend = async (id, text) => { await call("agent.turn.before", { agent: agentPayload(id), turnId: `own-${paseo.sent.length}` }); void text; };
     paseo.onTurnEnd = async (id, text, r) => {
-      if (text === "/compact" && o.autoCompact !== false) { const rec = readJsonFile(join(t.home, "sessions", `${id}.json`)); writeFileSync(rec.transcriptPath, JSON.stringify({ type: "system", subtype: "compact_boundary", timestamp: new Date(clock.now()).toISOString(), compactMetadata: { trigger: "manual", preTokens: 150000, postTokens: 8000 } }) + "\n", { flag: "a" }); }
+      if (text.startsWith("/compact") && o.autoCompact !== false) { const rec = readJsonFile(join(t.home, "sessions", `${id}.json`)); writeFileSync(rec.transcriptPath, JSON.stringify({ type: "system", subtype: "compact_boundary", timestamp: new Date(clock.now()).toISOString(), compactMetadata: { trigger: "manual", preTokens: 150000, postTokens: 8000 } }) + "\n", { flag: "a" }); }
       await call("agent.turn.after", { agent: agentPayload(id), turnId: "own", outcome: paseo.outcomeKind === "canceled" ? { kind: "canceled", reason: "x" } : r.status === "idle" ? { kind: "completed" } : { kind: "failed", error: { message: "x", code: r.code } } });
     };
   }

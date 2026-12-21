@@ -139,6 +139,25 @@ function configCmd(args, env = process.env) {
   console.log(`${key} = ${JSON.stringify(value)}`);
 }
 
+/** R62: `compact-coordinators [--wait SECS]` asks the running plugin to compact every idle coordinator over the floor (before a planned Paseo restart). It leaves a request file; the plugin's next sweep takes it. */
+async function compactCoordinatorsCmd(args, env = process.env) {
+  const wi = args.indexOf("--wait");
+  const waitS = wi >= 0 ? Number(args[wi + 1]) : 0;
+  if (args.some((x, i) => x !== "--wait" && i !== wi + 1) || (wi >= 0 && !(waitS > 0))) { process.stderr.write("usage: pcic compact-coordinators [--wait SECS]\n"); process.exit(2); }
+  const dir = join(pcicHome(env), "requests");
+  mkdirSync(dir, { recursive: true });
+  const id = `${Date.now().toString(36)}${process.pid}`;
+  const req = join(dir, `compact-coordinators.${id}.json`);
+  writeFileSync(req, JSON.stringify({ at: new Date().toISOString() }) + "\n");
+  if (!(waitS > 0)) { console.log(`requested: ${req}`); return; }
+  const done = join(dir, `compact-coordinators.${id}.done.json`);
+  for (let t = 0; t < waitS; t++) {
+    if (existsSync(done)) { console.log(readFileSync(done, "utf8").trim()); return; }
+    await new Promise((r) => setTimeout(r, 1000));
+  }
+  process.stderr.write(`error: no answer in ${waitS} s; the request is still queued: ${req}\n`); process.exit(1);
+}
+
 const [cmd, ...args] = process.argv.slice(2);
 if (cmd === "hook") {
   const r = await run(args[0], await readStdin(), process.env);
@@ -148,4 +167,5 @@ if (cmd === "hook") {
 } else if (cmd === "install") install(args.includes("--uninstall"));
 else if (cmd === "doctor") doctor();
 else if (cmd === "config") configCmd(args);
-else { console.error("usage: pcic install [--uninstall] | doctor | config <key> [value] | hook <event>"); process.exit(2); }
+else if (cmd === "compact-coordinators") await compactCoordinatorsCmd(args);
+else { console.error("usage: pcic install [--uninstall] | doctor | config <key> [value] | compact-coordinators [--wait SECS] | hook <event>"); process.exit(2); }

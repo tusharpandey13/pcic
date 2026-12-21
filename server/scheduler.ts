@@ -1,13 +1,13 @@
 // Per-agent state, hooks, sweeper and queue (SPEC: State machine, R1..R12, R16, R20, R26, R27, R35..R39).
 import { randomUUID } from "node:crypto";
-import { mkdirSync, statSync, watch, type FSWatcher } from "node:fs";
+import { appendFileSync, mkdirSync, readdirSync, renameSync, statSync, watch, writeFileSync, type FSWatcher } from "node:fs";
 import { join } from "node:path";
 import { loadConfig, num, pcicHome } from "../server/common.mjs";
 import { MSG_PREFIX } from "../shared/cold-card.js";
 import { makeSender, realTimer, turnFirstUser, type Handle, type PaseoLike, type Snap, type Timer } from "./send.js";
 import { makeStore, type SessionRecord } from "./store.js";
-import { PAUSE_CODES, type Config } from "./types.js";
-import { runJob } from "./job.js";
+import { PAUSE_CODES, RECORDS_TEXT, type Config } from "./types.js";
+import { runForced, runJob } from "./job.js";
 import { makeCards, type CardChoice } from "./card.js";
 import { cardsDir } from "./card.mjs";
 
@@ -16,7 +16,18 @@ export interface Job { id: string; anchor: number; sent: number; ownSeen: number
 export interface Agent {
   id: string; cwd: string; parent: string | null; labels: Record<string, string>; state: State; result?: string;
   anchor: number; due: number; deadline: number; ttlObs: number | null; turnStart: number | null; ownActive: boolean; job: Job | null;
+  /** Context size and background-work count seen by the last check(), the trigger of the running compaction, and the forced-compaction bookkeeping (R58..R63). */
+  tokens: number | null; bg: number; trigger: Trigger; lastTokens: number | null; force: { level: "soft" | "hard"; since: number } | null;
+  turnsSince: number; lastForceAt: number; afterWatch: boolean; coolNoted: boolean;
 }
+export type Trigger = "soft" | "hard" | "idle" | "manual";
+type Kind = "idle" | "soft" | "hard" | "planned";
+const COORD_ROLES = new Set(["lead", "backend", "observer"]);
+const roleOf = (l: Record<string, string> | undefined) => Object.entries(l ?? {}).filter(([k]) => k === "role" || k.endsWith(".role")).map(([, v]) => v);
+/** R58: a coordinator by its labels: any `*.role` label whose value is lead, backend or observer. */
+export const coordRole = (l: Record<string, string> | undefined) => roleOf(l).some((v) => COORD_ROLES.has(v));
+/** R58: a worker by its labels: role worker, or an `ens.task` label without a coordinator role. */
+export const workerLabels = (l: Record<string, string> | undefined) => !coordRole(l) && (roleOf(l).includes("worker") || (l !== undefined && "ens.task" in l));
 export interface Deps {
   env: NodeJS.ProcessEnv; now?: () => number; timer?: Timer; log?: (m: string) => void; cliTimeoutMs?: number;
 }
@@ -68,20 +79,34 @@ export function createPcic(deps: Deps) {
   };
   const mk = (id: string, cwd: string, labels: Record<string, string>, parent: string | null): Agent => {
     let a = agents.get(id);
-    if (!a) agents.set(id, (a = { id, cwd, parent, labels: labels ?? {}, state: "active", anchor: 0, due: 0, deadline: 0, ttlObs: null, turnStart: null, ownActive: false, job: null }));
+    if (!a) agents.set(id, (a = { id, cwd, parent, labels: labels ?? {}, state: "active", anchor: 0, due: 0, deadline: 0, ttlObs: null, turnStart: null, ownActive: false, job: null, tokens: null, bg: 0, trigger: "idle", lastTokens: null, force: null, turnsSince: 0, lastForceAt: 0, afterWatch: false, coolNoted: false }));
     a.cwd = cwd || a.cwd; a.parent = parent ?? a.parent; if (labels) a.labels = labels;
     return a;
   };
   const absorb = (a: Agent, s: Snap | null) => { if (s?.labels) a.labels = s.labels; if (s?.cwd) a.cwd = s.cwd; };
 
+  const hasChildren = (id: string) => [...agents.values()].some((x) => x.parent === id || x.labels[PARENT_LABEL] === id);
+  /** R58: a coordinator by role label, or (no role and no task label) by having children. */
+  const coordinator = (a: Agent) => coordRole(a.labels) || (roleOf(a.labels).length === 0 && !workerLabels(a.labels) && hasChildren(a.id));
+  /** R63: one JSON line per compaction for the observer. A failure to write is never fatal. */
+  const writeCompactionLog = (rec: Record<string, unknown>) => {
+    try { appendFileSync(cfg.compactionsLog, JSON.stringify({ ts: new Date(now()).toISOString(), ...rec }) + "\n"); } catch (e) { log(`pcic: compactions log write failed (${(e as NodeJS.ErrnoException)?.code ?? "error"})`); }
+  };
+  const onCompacted = (a: Agent) => {
+    writeCompactionLog({ agent: a.id, before_tokens: a.tokens, after_tokens: null, trigger: a.trigger, background: a.bg });
+    log(`pcic: compaction trigger=${a.trigger} before=${a.tokens ?? "?"} background=${a.bg} at=${now()}`);
+    a.afterWatch = true; a.turnsSince = 0; a.coolNoted = false;
+    if (a.trigger !== "idle") a.lastForceAt = now();
+  };
   const finish = (a: Agent, state: "done" | "skipped", result: string, ev: { event: string; reason?: string; tokens?: number | null; pre?: number | null; post?: number | null; mode?: string; ms?: number }) => {
     if (a.state !== "active") { a.state = state; a.result = result; } // when the owner is back, the new turn owns the state
-    store.hist({ agent: a.id, ...ev });
+    store.hist({ agent: a.id, ...ev, ...(ev.event === "compacted" ? { trigger: a.trigger, bg: a.bg } : {}) } as any);
+    if (ev.event === "compacted") onCompacted(a);
   };
   const skip = (a: Agent, reason: string) => finish(a, "skipped", reason, { event: "skipped", reason });
 
   /** R10. Returns the skip reason, or null when the agent may be handled now. */
-  async function check(a: Agent, strict = true): Promise<string | null> {
+  async function check(a: Agent, strict = true, kind: Kind = "idle"): Promise<string | null> {
     if (!cfg.enabled) return "disabled";
     if (store.pause() !== null && (store.pause() as number) > now()) return "paused";
     const h = handle(a.id);
@@ -92,15 +117,19 @@ export function createPcic(deps: Deps) {
     if (!claudeOnly(s.provider ?? "claude") || s.archivedAt) return "excluded";
     if (optedOut(a)) return a.labels.pcic === "off" ? "opted_out" : "excluded";
     if (s.internal || s.background) return "excluded";
-    if ((a.parent || s.labels?.[PARENT_LABEL]) && !cfg.includeSubagents) return "subagent";
+    if (workerLabels(a.labels)) return "worker"; // R58: workers are short-lived
+    if ((a.parent || s.labels?.[PARENT_LABEL]) && !cfg.includeSubagents && !coordRole(a.labels)) return "subagent"; // R58: a coordinator has a parent too
     if ((s.status !== "idle" && s.status !== "closed") || s.activeTurn || (s.pendingPermissions?.length ?? 0) > 0) return "not_idle";
-    if ((num(s.backgroundWork?.count) ?? 0) > 0) return "background_work";
+    const bg = num(s.backgroundWork?.count) ?? 0; a.bg = bg;
+    // R59: background jobs are not part of the context and their notices arrive after a compaction; only the soft line waits for them.
+    if (bg > 0 && (kind === "soft" || !coordinator(a))) return "background_work";
     if (a.job?.foreign) return "not_idle";
     const used = num(s.lastUsage?.contextWindowUsedTokens);
     const tokens = used ? used : num(store.session(a.id)?.contextTokens) || null;
     if (tokens === null) return "unknown_context";
-    if (tokens < cfg.minContextTokens) return "small";
-    if (strict && effTtl(a, store.session(a.id)) <= 300 && cfg.ttlSeconds > 600) return "ttl_5m";
+    if (tokens < (kind === "soft" ? cfg.softTokens : kind === "hard" ? cfg.hardTokens : cfg.minContextTokens)) return "small";
+    a.tokens = tokens;
+    if (strict && kind === "idle" && effTtl(a, store.session(a.id)) <= 300 && cfg.ttlSeconds > 600) return "ttl_5m";
     return null;
   }
 
@@ -134,7 +163,7 @@ export function createPcic(deps: Deps) {
     if (!j || j.sent === 0 || j.ownSeen >= j.sent) return false;
     let first: { text: string; messageId: string | null } | null = null;
     try { if (turnId) first = turnFirstUser(await handle(a.id).timeline.refetch({ direction: "tail", limit: 20, wholeTurns: true }), turnId); } catch {}
-    const own = first === null ? true : (first.messageId?.startsWith(MSG_PREFIX) ?? false) || first.text.startsWith("[pcic checkpoint]") || first.text === "/compact"; // R16, R52
+    const own = first === null ? true : (first.messageId?.startsWith(MSG_PREFIX) ?? false) || first.text.startsWith("[pcic checkpoint]") || first.text.startsWith("/compact"); // R16, R52 (a forced compaction carries the keep list after /compact)
     if (own) j.ownSeen++;
     return own;
   }
@@ -158,7 +187,7 @@ export function createPcic(deps: Deps) {
         const a = mk(agent.id, agent.cwd, null as any, agent.parentAgentId ?? null);
         if (await ownTurn(a, turnId ?? null)) { a.ownActive = true; return; }
         if (a.job) { a.job.foreign = true; if (now() - a.job.lastSendAt <= 2000) store.hist({ agent: a.id, event: "race" }); }
-        a.state = "active"; a.turnStart = now();
+        a.state = "active"; a.turnStart = now(); a.force = null; // a new turn: the size is judged again at its end
       } catch { log("pcic: turn.before failed"); }
     },
     async "agent.turn.after"({ agent, outcome }: any, ctx: any) {
@@ -183,10 +212,86 @@ export function createPcic(deps: Deps) {
         const fresh = rec && a.turnStart !== null && (num(rec.writtenAt) ?? 0) >= a.turnStart && num(rec.lastAssistantAt) !== null;
         schedule(a, fresh ? (rec as SessionRecord).lastAssistantAt : now());
         a.turnStart = null;
+        await afterTurn(a);
       } catch { log("pcic: turn.after failed"); }
     },
     async "agent.archive.after"({ agent }: any) { agents.delete(agent?.id); },
   };
+
+  // ---- forced compaction (R58..R63) -----------------------------------------------------------
+  const newJob = (a: Agent) => (anchor: number) => (a.job = { id: randomUUID(), anchor, sent: 0, ownSeen: 0, foreign: false, startedAt: now(), lastSendAt: 0, ownOutcome: null });
+  /** After a foreign turn: log the size after a compaction, spot a manual one, and decide whether the size calls for a forced compaction. */
+  async function afterTurn(a: Agent) {
+    const s = (() => { try { return handle(a.id).current(); } catch { return null; } })();
+    const used = num(s?.lastUsage?.contextWindowUsedTokens);
+    const tok = used ? used : num(store.session(a.id)?.contextTokens) || null;
+    a.turnsSince++; a.force = null;
+    if (tok !== null) {
+      if (a.afterWatch) { writeCompactionLog({ agent: a.id, kind: "after", after_tokens: tok }); a.afterWatch = false; }
+      else if (a.lastTokens !== null && tok < a.lastTokens * 0.6) writeCompactionLog({ agent: a.id, before_tokens: a.lastTokens, after_tokens: tok, trigger: "manual", background: num(s?.backgroundWork?.count) ?? 0 }); // heuristic: a drop of 40% with no pcic job is the owner's /compact
+      a.lastTokens = tok;
+    }
+    if (!cfg.forceCompact || tok === null || workerLabels(a.labels) || !coordinator(a)) return;
+    const level = tok >= cfg.hardTokens ? "hard" : tok >= cfg.softTokens ? "soft" : null;
+    if (!level) return;
+    const t = now();
+    if (a.lastForceAt && (a.turnsSince < cfg.forceCooldownTurns || t - a.lastForceAt < cfg.forceCooldownMinutes * 60e3)) { if (!a.coolNoted) { a.coolNoted = true; store.hist({ agent: a.id, event: "skipped", reason: "cooldown" }); } return; }
+    a.force = { level, since: t };
+    if (level === "hard") await tryForce(a);
+  }
+  /** Starts the forced compaction when the agent may be handled now. `not_idle` keeps the request for the next sweep. */
+  async function tryForce(a: Agent): Promise<void> {
+    const f = a.force;
+    if (!f || closed || !["idle_wait", "skipped", "done"].includes(a.state)) return;
+    if (f.level === "soft" && now() - f.since < cfg.boundarySeconds * 1000) return; // R60: a task boundary is a quiet stretch with no new turn
+    if (inflight.size >= cfg.maxConcurrent) return;
+    const why = await check(a, true, f.level);
+    if (!a.force || !["idle_wait", "skipped", "done"].includes(a.state)) return;
+    if (why === "not_idle") return;
+    if (why === "background_work") return; // the soft line waits for background jobs; the hard line never does
+    a.force = null;
+    if (why) { store.hist({ agent: a.id, event: "skipped", reason: why }); return; }
+    const t = now();
+    while (starts.length && t - starts[0] > 3600e3) starts.shift();
+    if (starts.length >= cfg.maxJobsPerHour) { store.hist({ agent: a.id, event: "skipped", reason: "rate_cap" }); return; }
+    starts.push(t); lastStart = t;
+    launchForced(a, f.level);
+  }
+  function launchForced(a: Agent, level: Kind): Promise<void> {
+    a.trigger = level === "planned" ? "manual" : (level as Trigger); a.state = "compact";
+    const p: Promise<void> = runForced({ a, cfg: () => cfg, store, sender, now, check: (x) => check(x, true, level), finish, handle, newJob: newJob(a), keepList: cfg.keepList, recordsText: RECORDS_TEXT })
+      .catch(() => log("pcic: forced job failed")).finally(() => { inflight.delete(p); if (a.job) a.job = null; });
+    inflight.add(p);
+    return p;
+  }
+  /** R62: compacts every idle coordinator over the floor now (a planned restart is coming). Returns what happened to each. */
+  async function compactCoordinators(): Promise<{ compacted: string[]; skipped: { id: string; reason: string }[] }> {
+    const out = { compacted: [] as string[], skipped: [] as { id: string; reason: string }[] };
+    reloadConfig();
+    const list = [...agents.values()].filter((a) => a.state !== "untracked" && !workerLabels(a.labels) && coordinator(a));
+    const one = async (a: Agent) => {
+      if (!["idle_wait", "skipped", "done"].includes(a.state)) return void out.skipped.push({ id: a.id, reason: "busy" });
+      const why = await check(a, true, "planned");
+      if (why) return void out.skipped.push({ id: a.id, reason: why });
+      await launchForced(a, "planned");
+      const r = a.result ?? "";
+      (r === "compacted" ? out.compacted : (out.skipped as any)).push(r === "compacted" ? a.id : { id: a.id, reason: r || "unknown" });
+    };
+    for (let i = 0; i < list.length; i += cfg.maxConcurrent) await Promise.all(list.slice(i, i + cfg.maxConcurrent).map(one));
+    return out;
+  }
+  /** R62: the CLI leaves requests/compact-coordinators.<id>.json; the sweep takes one, runs it in the background and writes <name>.done.json. */
+  function takeRequests() {
+    const dir = join(home, "requests");
+    let names: string[] = [];
+    try { names = readdirSync(dir).filter((n) => /^compact-coordinators\.[A-Za-z0-9_-]+\.json$/.test(n)); } catch { return; }
+    for (const n of names) {
+      try { renameSync(join(dir, n), join(dir, n.replace(/\.json$/, ".taken"))); } catch { continue; }
+      const p: Promise<void> = compactCoordinators().then((res) => { writeFileSync(join(dir, n.replace(/\.json$/, ".done.json")), JSON.stringify({ at: new Date(now()).toISOString(), ...res })); })
+        .catch(() => { try { writeFileSync(join(dir, n.replace(/\.json$/, ".done.json")), JSON.stringify({ error: "failed" })); } catch {} }).finally(() => inflight.delete(p));
+      inflight.add(p);
+    }
+  }
 
   // ---- sweeper --------------------------------------------------------------------------------
   async function sweep(): Promise<void> {
@@ -200,6 +305,8 @@ export function createPcic(deps: Deps) {
       await cards.autoScan(); // R48: the fallback for the cards/ watcher
       const t = now();
       if (!cfg.enabled) { for (const a of agents.values()) if (a.state === "queued") { a.state = "done"; a.result = "disabled"; } return; }
+      takeRequests();
+      for (const a of [...agents.values()]) if (a.force) await tryForce(a);
       for (const a of [...agents.values()]) {
         if (a.state !== "idle_wait") continue;
         if (a.anchor > t) schedule(a, t); // R9
@@ -230,8 +337,8 @@ export function createPcic(deps: Deps) {
       if (a.state !== "queued") continue;
       if (why) { skip(a, why); continue; }
       starts.push(t); lastStart = t;
-      a.state = cfg.checkpoint === "awt" && store.session(a.id)?.awtDir ? "checkpoint" : "compact";
-      const p: Promise<void> = runJob({ a, cfg: () => cfg, store, sender, now, check, finish, handle, newJob: (anchor) => (a.job = { id: randomUUID(), anchor, sent: 0, ownSeen: 0, foreign: false, startedAt: now(), lastSendAt: 0, ownOutcome: null }) })
+      a.state = cfg.checkpoint === "awt" && store.session(a.id)?.awtDir ? "checkpoint" : "compact"; a.trigger = "idle";
+      const p: Promise<void> = runJob({ a, cfg: () => cfg, store, sender, now, check, finish, handle, newJob: newJob(a) })
         .catch(() => log("pcic: job failed")).finally(() => { inflight.delete(p); if (a.job) a.job = null; });
       inflight.add(p);
     }
@@ -242,6 +349,8 @@ export function createPcic(deps: Deps) {
     /** R47: the RPC. `p` is the client the RPC handler received; with it the plugin can work after a daemon restart without waiting for a hook event. */
     choose: async (input: { cardId: string; choice: CardChoice; always?: boolean }, p?: PaseoLike) => { if (p && !closed) await startIfNeeded(p); reloadConfig(); return cards.choose(input); },
     autoScan: () => cards.autoScan(),
+    /** R62: the RPC and the test entry. `p` is the client the RPC handler received. */
+    compactCoordinators: async (p?: PaseoLike) => { if (p && !closed) await startIfNeeded(p); await startP; return compactCoordinators(); },
     /** R48: watch cards/ so an auto card is acted on within moments. Returns the closer. A failed watch is not fatal: the sweep scans too. */
     watchCards: (): (() => void) => {
       try {

@@ -18,6 +18,9 @@ export const nowMs = (env = process.env) => {
 /** R3: the hook acts only for Paseo-launched agents that are not opted out. */
 export const hookActive = (env = process.env) => !!env.PASEO_AGENT_ID && env.PCIC_OFF !== "1";
 
+/** The default `/compact` instruction for a forced compaction: what a coordinator must keep, and what it may drop. */
+export const KEEP_LIST = "Keep, as short lines: (1) who I am: role, parent, owner, current top goal; (2) open work: each agent I own with its id, task and expected result, and each open watch, expect, Sentinel or schedule id; (3) open questions to the owner with their ids, and promises I made; (4) decisions taken since the last record, each with the path or commit where it is written; (5) the paths of my state files, so I re-read them instead of remembering them. Drop: tool output, file contents, message bodies already acted on, finished threads, and how a past result was reached.";
+
 const int = (min) => (v) => typeof v === "number" && Number.isInteger(v) && v >= min;
 const bool = (v) => typeof v === "boolean";
 const str = (v) => typeof v === "string";
@@ -30,6 +33,10 @@ export const SCHEMA = {
   pauseMinutes: [60, int(1)], sweepSeconds: [30, int(1)], sendMode: ["auto", (v) => ["auto", "plugin", "cli"].includes(v)],
   paseoBin: ["paseo", (v) => str(v) && v.length > 0],
   coldChoice: ["ask", (v) => v === "ask" || v === "resume" || v === "checkpoint"], freshContextTokens: [20000, int(0)], markerSeconds: [600, int(0)],
+  // Size-triggered compaction of coordinators (R58..R63): soft line at a task boundary, hard line at the next turn end.
+  forceCompact: [true, bool], softTokens: [150000, int(1)], hardTokens: [200000, int(1)], boundarySeconds: [60, int(0)],
+  forceCooldownTurns: [20, int(0)], forceCooldownMinutes: [30, int(0)], keepList: [KEEP_LIST, str],
+  compactionsLog: ["/var/lib/paseo/.paseo/plugin-data/sentinel/shared/compactions.log", str],
   // $/M tokens per model family, from the Anthropic pricing page (18-Nov-2026). Matched by regex on the model id, first hit wins.
   prices: [null, (v) => v === null || (typeof v === "object" && !Array.isArray(v))],
 };
@@ -85,13 +92,13 @@ export function createExcl(path) {
   try { closeSync(openSync(path, "wx")); return true; } catch (e) { if (e?.code === "EEXIST") return false; throw e; }
 }
 
-const FIELDS = ["agent", "event", "reason", "tokens", "pre", "post", "mode", "ms", "choice", "always"];
+const FIELDS = ["agent", "event", "reason", "tokens", "pre", "post", "mode", "ms", "choice", "always", "trigger", "bg"];
 const failed = new Set();
 /** R40: one JSON line per event, whitelisted fields only (no prompt, reply, path or cwd), rotated at 5 MB. A failure is logged once and changes nothing. */
 export function record(home, ev, { now = Date.now(), log = (m) => { process.stderr.write(m + "\n"); } } = {}) {
   try {
     const line = { v: 1, at: new Date(now).toISOString() };
-    for (const f of FIELDS) if (ev[f] !== undefined && ev[f] !== null) line[f] = f === "agent" || f === "event" || f === "reason" || f === "mode" || f === "choice" ? String(ev[f]).slice(0, 200) : f === "always" ? !!ev[f] : ev[f];
+    for (const f of FIELDS) if (ev[f] !== undefined && ev[f] !== null) line[f] = f === "agent" || f === "event" || f === "reason" || f === "mode" || f === "choice" || f === "trigger" ? String(ev[f]).slice(0, 200) : f === "always" ? !!ev[f] : ev[f];
     const p = join(home, "history.jsonl");
     mkdirSync(home, { recursive: true });
     try { if (statSync(p).size > 5 * 1024 * 1024) renameSync(p, p + ".1"); } catch (e) { if (e?.code !== "ENOENT") throw e; }

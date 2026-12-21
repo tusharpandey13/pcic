@@ -5,7 +5,11 @@ export interface Config {
   pauseMinutes: number; sweepSeconds: number; sendMode: "auto" | "plugin" | "cli"; paseoBin: string;
   coldChoice: "ask" | "resume" | "checkpoint"; freshContextTokens: number; markerSeconds: number;
   prices: Record<string, unknown> | null;
+  forceCompact: boolean; softTokens: number; hardTokens: number; boundarySeconds: number; forceCooldownTurns: number; forceCooldownMinutes: number;
+  keepList: string; compactionsLog: string;
 }
+/** R58: the first turn of a forced compaction. The records come first, so the summary can be thin. Starts with the checkpoint marker so pcic recognises its own turn. */
+export const RECORDS_TEXT = `[pcic checkpoint] Maintenance turn from the pcic tool, not a message from the owner. Your context is large and will be compacted next. For this turn only: write any decision, promise or state that is not yet in your records (ledger, notes, result or state files) into them now, and start no other work. Then reply with exactly one line: records saved, or records failed: <reason>. This is not a new task; its limits end with that reply.`;
 export const CHECKPOINT_TEXT = `[pcic checkpoint] Maintenance turn from the pcic tool, not a message from the owner. This session has been idle; its prompt cache expires soon and the conversation will be compacted next. For this turn only: save state and start no work. Bring the awt record up to date: run awt state --now "<what you were doing, where you stopped>" --next "<the owner's pending next step>"; for each decision made since the last awt record, awt decide "<choice>" --why "<reason>"; for each fact needed later that is in no file, awt note "<fact>". Then reply with exactly one line: checkpoint saved, or checkpoint failed: <reason>. This is not a new task and does not change the task; its limits end with that reply.`;
 /** R27: error codes that pause every job. Matched by code, never by message text. */
 export const PAUSE_CODES = new Set(["rate_limit", "rate_limit_error", "overloaded", "overloaded_error", "usage_limit", "usage_limit_reached", "quota_exceeded", "authentication_error", "auth_error", "unauthorized", "invalid_api_key", "billing_error"]);

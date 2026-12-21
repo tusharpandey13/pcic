@@ -33,6 +33,13 @@ export const chooseRpc = defineRpc({
   output: z.object({ status: z.enum(STATUSES), detail: z.string().optional() }),
 });
 
+/** R62: compact every idle coordinator over the floor now; for a planned restart. */
+export const compactCoordinatorsRpc = defineRpc({
+  name: "pcic.compactCoordinators",
+  input: z.object({}),
+  output: z.object({ compacted: z.array(z.string()), skipped: z.array(z.object({ id: z.string(), reason: z.string() })) }),
+});
+
 const LINE = /^\[pcic-card v1 ([0-9a-f]{16}) idle=(\d+) tokens=(\d+) resume=(-|[\d.]+) compact=(-|[\d.]+) checkpoint=(-|[\d.]+) awt=([01])( auto=1)?\]$/;
 const usd = (s: string): number | null => (s === "-" ? null : Number(s));
 

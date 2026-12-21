@@ -79,12 +79,13 @@ export function makeSender(d: SenderDeps) {
       const p = d.paseo(); if (!p) return false;
       try { if (mode() === "plugin") await p.agents.ref(id).send(text, messageId ? { ...opts, messageId } : opts); else await cliSend(id, text); return true; } catch { return false; }
     },
-    /** Exactly `/compact`, then wait for the turn to end. */
-    async compact(id: string, timeoutS: number, messageId?: string): Promise<Outcome> {
+    /** `/compact` (with the keep list as its instruction when given), then wait for the turn to end. */
+    async compact(id: string, timeoutS: number, messageId?: string, instruction?: string): Promise<Outcome> {
       const p = d.paseo(); if (!p) return { kind: "send_failed" };
       const h = p.agents.ref(id);
+      const text = instruction ? `/compact ${instruction}` : "/compact";
       try {
-        if (mode() === "plugin") await h.send("/compact", messageId ? { ...opts, messageId } : opts); else await cliSend(id, "/compact");
+        if (mode() === "plugin") await h.send(text, messageId ? { ...opts, messageId } : opts); else await cliSend(id, text);
         return await race(h.waitForFinish(timeoutS * 1000).then(fromRun), timeoutS * 1000);
       } catch { return { kind: "send_failed" }; }
     },
