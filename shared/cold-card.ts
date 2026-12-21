@@ -35,7 +35,7 @@ export const chooseRpc = defineRpc({
 
 /** R62: compact every idle coordinator over the floor now; for a planned restart. */
 export const compactCoordinatorsRpc = defineRpc({
-  name: "pcic.compactCoordinators",
+  name: "pcic.compact-coordinators",
   input: z.object({}),
   output: z.object({ compacted: z.array(z.string()), skipped: z.array(z.object({ id: z.string(), reason: z.string() })) }),
 });
