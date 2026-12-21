@@ -63,7 +63,7 @@ test("R65 a dropped /compact message: the instruction is lost, yet the nudge nam
   r.cleanup();
 });
 test("R64 the label overrides the config template; the template applies to coordinators only; {agentId} and {agentShort} are filled", async () => {
-  const r = rig({ cfg: { forceCompact: false, stateFile: "/state/{agentShort}/{agentId}.md" } });
+  const r = rig({ cfg: { forceCompact: false, stateFile: "/state/{agentShort}/{agentId}.md", maxConcurrent: 5 } });
   await idleAgent(r, ID, { labels: { "ens.role": "backend", "paseo.parent-agent-id": "agt_p" }, ...used(130000) });
   await idleAgent(r, "ffff0000aaaa", { labels: { "ens.role": "backend", "paseo.parent-agent-id": "agt_p", "pcic.state-file": "/mine/x.md" }, ...used(130000) });
   await idleAgent(r, "plain0000000", { ...used(130000) });
