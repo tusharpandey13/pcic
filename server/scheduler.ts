@@ -19,6 +19,8 @@ export interface Agent {
   /** Context size and background-work count seen by the last check(), the trigger of the running compaction, and the forced-compaction bookkeeping (R58..R63). */
   tokens: number | null; bg: number; trigger: Trigger; lastTokens: number | null; force: { level: "soft" | "hard"; since: number } | null;
   turnsSince: number; lastForceAt: number; afterWatch: boolean; coolNoted: boolean;
+  /** R64, R65: of the running or last compaction: a state file was known, the records check result, the nudge text sent. */
+  sf: boolean; records: "ok" | "stale" | null; nudged: string | null;
 }
 export type Trigger = "soft" | "hard" | "idle" | "manual";
 type Kind = "idle" | "soft" | "hard" | "planned";
@@ -79,7 +81,7 @@ export function createPcic(deps: Deps) {
   };
   const mk = (id: string, cwd: string, labels: Record<string, string>, parent: string | null): Agent => {
     let a = agents.get(id);
-    if (!a) agents.set(id, (a = { id, cwd, parent, labels: labels ?? {}, state: "active", anchor: 0, due: 0, deadline: 0, ttlObs: null, turnStart: null, ownActive: false, job: null, tokens: null, bg: 0, trigger: "idle", lastTokens: null, force: null, turnsSince: 0, lastForceAt: 0, afterWatch: false, coolNoted: false }));
+    if (!a) agents.set(id, (a = { id, cwd, parent, labels: labels ?? {}, state: "active", anchor: 0, due: 0, deadline: 0, ttlObs: null, turnStart: null, ownActive: false, job: null, tokens: null, bg: 0, trigger: "idle", lastTokens: null, force: null, turnsSince: 0, lastForceAt: 0, afterWatch: false, coolNoted: false, sf: false, records: null, nudged: null }));
     a.cwd = cwd || a.cwd; a.parent = parent ?? a.parent; if (labels) a.labels = labels;
     return a;
   };
@@ -88,12 +90,17 @@ export function createPcic(deps: Deps) {
   const hasChildren = (id: string) => [...agents.values()].some((x) => x.parent === id || x.labels[PARENT_LABEL] === id);
   /** R58: a coordinator by role label, or (no role and no task label) by having children. */
   const coordinator = (a: Agent) => coordRole(a.labels) || (roleOf(a.labels).length === 0 && !workerLabels(a.labels) && hasChildren(a.id));
+  /** R64: the agent's state file: the label `pcic.state-file` wins; else the config template, for coordinators only. Null when none is known. */
+  const stateFileOf = (a: Agent): string | null => {
+    const tpl = a.labels["pcic.state-file"] || (cfg.stateFile && coordinator(a) ? cfg.stateFile : "");
+    return tpl ? tpl.split("{agentId}").join(a.id).split("{agentShort}").join(a.id.slice(0, 8)) : null;
+  };
   /** R63: one JSON line per compaction for the observer. A failure to write is never fatal. */
   const writeCompactionLog = (rec: Record<string, unknown>) => {
     try { appendFileSync(cfg.compactionsLog, JSON.stringify({ ts: new Date(now()).toISOString(), ...rec }) + "\n"); } catch (e) { log(`pcic: compactions log write failed (${(e as NodeJS.ErrnoException)?.code ?? "error"})`); }
   };
   const onCompacted = (a: Agent) => {
-    writeCompactionLog({ agent: a.id, before_tokens: a.tokens, after_tokens: null, trigger: a.trigger, background: a.bg });
+    writeCompactionLog({ agent: a.id, before_tokens: a.tokens, after_tokens: null, trigger: a.trigger, background: a.bg, state: a.sf ? "file" : "none", ...(a.records ? { records: a.records } : {}) });
     log(`pcic: compaction trigger=${a.trigger} before=${a.tokens ?? "?"} background=${a.bg} at=${now()}`);
     a.afterWatch = true; a.turnsSince = 0; a.coolNoted = false;
     if (a.trigger !== "idle") a.lastForceAt = now();
@@ -227,7 +234,7 @@ export function createPcic(deps: Deps) {
     const tok = used ? used : num(store.session(a.id)?.contextTokens) || null;
     a.turnsSince++; a.force = null;
     if (tok !== null) {
-      if (a.afterWatch) { writeCompactionLog({ agent: a.id, kind: "after", after_tokens: tok }); a.afterWatch = false; }
+      if (a.afterWatch) { writeCompactionLog({ agent: a.id, kind: "after", after_tokens: tok, ...(a.nudged ? { nudge: a.nudged } : {}) }); a.afterWatch = false; a.nudged = null; }
       else if (a.lastTokens !== null && tok < a.lastTokens * 0.6) writeCompactionLog({ agent: a.id, before_tokens: a.lastTokens, after_tokens: tok, trigger: "manual", background: num(s?.backgroundWork?.count) ?? 0 }); // heuristic: a drop of 40% with no pcic job is the owner's /compact
       a.lastTokens = tok;
     }
@@ -259,7 +266,7 @@ export function createPcic(deps: Deps) {
   }
   function launchForced(a: Agent, level: Kind): Promise<void> {
     a.trigger = level === "planned" ? "manual" : (level as Trigger); a.state = "compact";
-    const p: Promise<void> = runForced({ a, cfg: () => cfg, store, sender, now, check: (x) => check(x, true, level), finish, handle, newJob: newJob(a), keepList: cfg.keepList, recordsText: RECORDS_TEXT })
+    const p: Promise<void> = runForced({ a, cfg: () => cfg, store, sender, now, check: (x) => check(x, true, level), finish, handle, newJob: newJob(a), keepList: cfg.keepList, recordsText: RECORDS_TEXT, stateFile: stateFileOf(a) })
       .catch(() => log("pcic: forced job failed")).finally(() => { inflight.delete(p); if (a.job) a.job = null; });
     inflight.add(p);
     return p;
@@ -338,7 +345,7 @@ export function createPcic(deps: Deps) {
       if (why) { skip(a, why); continue; }
       starts.push(t); lastStart = t;
       a.state = cfg.checkpoint === "awt" && store.session(a.id)?.awtDir ? "checkpoint" : "compact"; a.trigger = "idle";
-      const p: Promise<void> = runJob({ a, cfg: () => cfg, store, sender, now, check, finish, handle, newJob: newJob(a) })
+      const p: Promise<void> = runJob({ a, cfg: () => cfg, store, sender, now, check, finish, handle, newJob: newJob(a), stateFile: stateFileOf(a) })
         .catch(() => log("pcic: job failed")).finally(() => { inflight.delete(p); if (a.job) a.job = null; });
       inflight.add(p);
     }

@@ -1,0 +1,91 @@
+// R64, R65: the state file. A compaction is preceded by a records turn whose write is proven by the file's mtime, and followed by one nudge that names the file.
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { readFileSync, utimesSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { KEEP_LIST } from "../server/common.mjs";
+import { RECORDS_TEXT, nudgeText, stateRecordsText } from "../server/types.js";
+import { T0, historyOf, idleAgent, rig, type Rig } from "./harness.js";
+
+const ID = "abcdef123456";
+const used = (n: number, bg = 0) => ({ lastUsage: { contextWindowUsedTokens: n }, backgroundWork: { count: bg } });
+const texts = (r: Rig) => r.paseo.sent.map((s) => s.text);
+const clog = (r: Rig): any[] => { try { return readFileSync(join(r.t.dir, "compactions.log"), "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l)); } catch { return []; } };
+/** A state file whose mtime is in the past; with `write`, the records turn rewrites it (the agent doing what it was asked). */
+function stateFile(r: Rig, name: string, write: boolean): string {
+  const sf = join(r.t.dir, name);
+  writeFileSync(sf, "old"); utimesSync(sf, 1e9, 1e9);
+  if (write) { const base = r.paseo.onSend; r.paseo.onSend = async (id, text) => { if (text.startsWith("[pcic checkpoint]") && text.includes("write your open items to")) writeFileSync(sf, "OPEN ITEMS: top goal G1; agent w1 task T1; watch exp-7; promise to the owner Q3"); await base(id, text); }; }
+  return sf;
+}
+const labels = (sf: string) => ({ "ens.role": "backend", "paseo.parent-agent-id": "agt_p", "pcic.state-file": sf });
+
+test("R64 records first: the records turn names the file, then /compact with the keep list and the path, then the nudge; mtime moved means ok", async () => {
+  const r = rig(); const sf = stateFile(r, "state.md", true);
+  await idleAgent(r, ID, { labels: labels(sf), ...used(210000, 1) }); await r.run();
+  assert.deepEqual(texts(r), [stateRecordsText(sf), `/compact ${KEEP_LIST} State file: ${sf}`, nudgeText(sf)]);
+  assert.match(stateRecordsText(sf), /write your open items to .* now: who you are and your top goal; your agents and tasks with expected results; your watch, expect and schedule ids; promises and open owner questions; decisions since your last record with their paths/);
+  assert.match(stateRecordsText(sf), /^\[pcic checkpoint\]/); assert.match(stateRecordsText(sf), /Then reply DONE/);
+  const first = clog(r)[0]; assert.equal(first.state, "file"); assert.equal(first.records, "ok"); assert.equal(first.trigger, "hard"); assert.equal(first.after_tokens, null);
+  r.cleanup();
+});
+test("R64 the mtime did not move: one retry, then compact anyway and log records stale", async () => {
+  const r = rig(); const sf = stateFile(r, "state.md", false);
+  await idleAgent(r, ID, { labels: labels(sf), ...used(210000) }); await r.run();
+  assert.deepEqual(texts(r), [stateRecordsText(sf), stateRecordsText(sf), `/compact ${KEEP_LIST} State file: ${sf}`, nudgeText(sf)]);
+  assert.equal(clog(r)[0].records, "stale");
+  assert.equal(historyOf(r.t).find((h) => h.event === "compacted").trigger, "hard");
+  r.cleanup();
+});
+test("R64 a stale write on the first try, a good one on the retry: compacts with records ok after two records turns", async () => {
+  const r = rig(); const sf = stateFile(r, "state.md", false);
+  let n = 0; const base = r.paseo.onSend;
+  r.paseo.onSend = async (id, text) => { if (text.startsWith("[pcic checkpoint]") && ++n === 2) writeFileSync(sf, "late write"); await base(id, text); };
+  await idleAgent(r, ID, { labels: labels(sf), ...used(210000) }); await r.run();
+  assert.deepEqual(texts(r), [stateRecordsText(sf), stateRecordsText(sf), `/compact ${KEEP_LIST} State file: ${sf}`, nudgeText(sf)]);
+  assert.equal(clog(r)[0].records, "ok");
+  r.cleanup();
+});
+test("R65 the nudge names the file and is logged on the after line at the next turn end", async () => {
+  const r = rig(); const sf = stateFile(r, "state.md", true);
+  await idleAgent(r, ID, { labels: labels(sf), ...used(210000) }); await r.run();
+  r.paseo.agents_.get(ID)!.snap.lastUsage = { contextWindowUsedTokens: 14000 }; await r.turn(ID);
+  const after = clog(r).find((l) => l.kind === "after"); assert.equal(after.after_tokens, 14000); assert.equal(after.nudge, nudgeText(sf)); assert.ok(after.nudge.startsWith("[agent] ")); assert.ok(after.nudge.includes(sf));
+  r.cleanup();
+});
+test("R65 a dropped /compact message: the instruction is lost, yet the nudge names the file and the file holds the open items", async () => {
+  const r = rig(); const sf = stateFile(r, "state.md", true); r.paseo.dropCompactInstruction = true;
+  await idleAgent(r, ID, { labels: labels(sf), ...used(210000) }); await r.run();
+  assert.deepEqual(texts(r), [stateRecordsText(sf), "/compact", nudgeText(sf)], "the compact text arrived bare");
+  const kept = readFileSync(sf, "utf8"); // what the agent re-reads on the nudge
+  for (const item of ["top goal G1", "agent w1 task T1", "watch exp-7", "promise to the owner Q3"]) assert.ok(kept.includes(item), item);
+  assert.ok(texts(r)[2].includes(sf));
+  r.cleanup();
+});
+test("R64 the label overrides the config template; the template applies to coordinators only; {agentId} and {agentShort} are filled", async () => {
+  const r = rig({ cfg: { forceCompact: false, stateFile: "/state/{agentShort}/{agentId}.md" } });
+  await idleAgent(r, ID, { labels: { "ens.role": "backend", "paseo.parent-agent-id": "agt_p" }, ...used(130000) });
+  await idleAgent(r, "ffff0000aaaa", { labels: { "ens.role": "backend", "paseo.parent-agent-id": "agt_p", "pcic.state-file": "/mine/x.md" }, ...used(130000) });
+  await idleAgent(r, "plain0000000", { ...used(130000) });
+  r.clock.set(T0 + 3300_000 + 1000); await r.sweep(); await r.run();
+  const sent = (id: string) => r.paseo.sent.filter((s) => s.id === id).map((s) => s.text);
+  assert.equal(sent(ID)[0], stateRecordsText(`/state/abcdef12/${ID}.md`));
+  assert.equal(sent("ffff0000aaaa")[0], stateRecordsText("/mine/x.md"));
+  assert.ok(sent("plain0000000")[0].startsWith("[pcic checkpoint] Maintenance turn from the pcic tool") && !sent("plain0000000")[0].includes("/state/"), "no state file for a plain agent");
+  r.cleanup();
+});
+test("R64 an idle compaction of an agent with a state file uses the records turn, the instruction with the path, and the nudge", async () => {
+  const r = rig({ cfg: { forceCompact: false } }); const sf = stateFile(r, "state.md", true);
+  await idleAgent(r, ID, { labels: labels(sf), ...used(130000) });
+  r.clock.set(T0 + 3300_000 + 1000); await r.sweep(); await r.run();
+  assert.deepEqual(texts(r), [stateRecordsText(sf), `/compact ${KEEP_LIST} State file: ${sf}`, nudgeText(sf)]);
+  assert.equal(clog(r)[0].trigger, "idle"); assert.equal(clog(r)[0].records, "ok");
+  r.cleanup();
+});
+test("R64 no state file known: as before, state none in the log, no nudge", async () => {
+  const r = rig();
+  await idleAgent(r, ID, { labels: { "ens.role": "backend", "paseo.parent-agent-id": "agt_p" }, ...used(210000) }); await r.run();
+  assert.deepEqual(texts(r), [RECORDS_TEXT, `/compact ${KEEP_LIST}`]);
+  const first = clog(r)[0]; assert.equal(first.state, "none"); assert.equal(first.records, undefined);
+  r.cleanup();
+});

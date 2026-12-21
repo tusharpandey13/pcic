@@ -109,6 +109,8 @@ export class FakePaseo implements PaseoLike {
   hold = false; active = 0; maxActive = 0; gates: (() => void)[] = []; sendTimes: number[] = []; onRefresh: (id: string) => void = () => {}; outcomeKind: "failed" | "canceled" = "failed";
   /** Real Paseo dispatches turn_started before it records the prompt: with lateEcho the user_message lands after turn.before. */
   lateEcho = false;
+  /** While true, `/compact <instruction>` arrives as a bare `/compact`: the instruction is lost. */
+  dropCompactInstruction = false;
   release() { this.hold = false; this.gates.splice(0).forEach((g) => g()); }
   now: () => number = () => 0;
   constructor(private rig: () => Rig | null) {}
@@ -126,6 +128,7 @@ export class FakePaseo implements PaseoLike {
     const a = () => this.agents_.get(id) as FakeAgent;
     const record = async (text: string, opts?: Record<string, unknown>) => {
       if (this.sendThrows) throw new Error("send refused");
+      if (this.dropCompactInstruction && text.startsWith("/compact ")) text = "/compact"; // the instruction text is lost on the way
       this.sent.push({ id, text, opts }); this.sendTimes.push(this.now()); this.active++; this.maxActive = Math.max(this.maxActive, this.active);
       const turnId = `own-${this.sent.length}`;
       const mid = opts?.messageId ? { messageId: opts.messageId } : {};

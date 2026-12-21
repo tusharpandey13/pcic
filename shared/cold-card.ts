@@ -80,7 +80,7 @@ export function transformText(text: unknown): PluginTimelineTransformResult | un
 
 /** R51: the messageId prefix pcic puts on every text it sends for a card (`/clear`, `/compact`, the resent prompt). */
 export const MSG_PREFIX = "pcic-";
-export const msgId = (what: "clear" | "compact" | "prompt" | "checkpoint", cardId: string): string => `${MSG_PREFIX}${what}-${cardId}`;
+export const msgId = (what: "clear" | "compact" | "prompt" | "checkpoint" | "nudge", cardId: string): string => `${MSG_PREFIX}${what}-${cardId}`;
 /** Paseo's own notice after `/clear` (Claude provider, `createClaudeSessionChangedNotice`). */
 export const SESSION_SWITCH = /^Claude switched to a new session: \S+ -> \S+$/;
 const EMPTY: PluginTimelineTransformResult = { items: [] };

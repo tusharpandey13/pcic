@@ -6,8 +6,12 @@ export interface Config {
   coldChoice: "ask" | "resume" | "checkpoint"; freshContextTokens: number; markerSeconds: number;
   prices: Record<string, unknown> | null;
   forceCompact: boolean; softTokens: number; hardTokens: number; boundarySeconds: number; forceCooldownTurns: number; forceCooldownMinutes: number;
-  keepList: string; compactionsLog: string;
+  keepList: string; compactionsLog: string; stateFile: string;
 }
+/** R64: the records turn when the agent has a state file. Starts with the checkpoint marker so pcic recognises its own turn. */
+export const stateRecordsText = (file: string) => `[pcic checkpoint] Maintenance turn from the pcic tool, not a message from the owner. Your context will be compacted next. For this turn only: write your open items to ${file} now: who you are and your top goal; your agents and tasks with expected results; your watch, expect and schedule ids; promises and open owner questions; decisions since your last record with their paths. Start no other work. Then reply DONE. This is not a new task; its limits end with that reply.`;
+/** R65: the one short message after a compaction. */
+export const nudgeText = (file: string) => `[agent] You were compacted. Re-read ${file} before anything else.`;
 /** R58: the first turn of a forced compaction. The records come first, so the summary can be thin. Starts with the checkpoint marker so pcic recognises its own turn. */
 export const RECORDS_TEXT = `[pcic checkpoint] Maintenance turn from the pcic tool, not a message from the owner. Your context is large and will be compacted next. For this turn only: write any decision, promise or state that is not yet in your records (ledger, notes, result or state files) into them now, and start no other work. Then reply with exactly one line: records saved, or records failed: <reason>. This is not a new task; its limits end with that reply.`;
 export const CHECKPOINT_TEXT = `[pcic checkpoint] Maintenance turn from the pcic tool, not a message from the owner. This session has been idle; its prompt cache expires soon and the conversation will be compacted next. For this turn only: save state and start no work. Bring the awt record up to date: run awt state --now "<what you were doing, where you stopped>" --next "<the owner's pending next step>"; for each decision made since the last awt record, awt decide "<choice>" --why "<reason>"; for each fact needed later that is in no file, awt note "<fact>". Then reply with exactly one line: checkpoint saved, or checkpoint failed: <reason>. This is not a new task and does not change the task; its limits end with that reply.`;

@@ -37,6 +37,7 @@ export const SCHEMA = {
   forceCompact: [true, bool], softTokens: [150000, int(1)], hardTokens: [200000, int(1)], boundarySeconds: [60, int(0)],
   forceCooldownTurns: [20, int(0)], forceCooldownMinutes: [30, int(0)], keepList: [KEEP_LIST, str],
   compactionsLog: ["/var/lib/paseo/.paseo/plugin-data/sentinel/shared/compactions.log", str],
+  stateFile: ["", str], // a path template with {agentId} and {agentShort}; "" means none (the label pcic.state-file still applies)
   // $/M tokens per model family, from the Anthropic pricing page (18-Nov-2026). Matched by regex on the model id, first hit wins.
   prices: [null, (v) => v === null || (typeof v === "object" && !Array.isArray(v))],
 };
