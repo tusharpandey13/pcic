@@ -168,7 +168,8 @@ export interface RigOpts { cfg?: Record<string, unknown>; env?: Record<string, s
 export function rig(o: RigOpts = {}): Rig {
   const t = tmp(o.env);
   mkdirSync(t.home, { recursive: true });
-  writeConfig(t, { staggerSeconds: 0, minContextTokens: 100000, compactionsLog: join(t.dir, "compactions.log"), ...o.cfg });
+  t.env.PCIC_COMPACTIONS_LOG ??= join(t.dir, "compactions.log"); // the env wins over the config key, so no test writes the live log
+  writeConfig(t, { staggerSeconds: 0, minContextTokens: 100000, ...o.cfg });
   const clock = new Clock();
   const logs: string[] = [];
   let self: Rig | null = null;

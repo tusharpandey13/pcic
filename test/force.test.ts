@@ -165,7 +165,7 @@ test("L3 the idle compaction is logged with trigger idle; an unexplained drop of
   r.cleanup(); r2.cleanup();
 });
 test("L1 an unwritable compactions log never breaks the compaction", async () => {
-  const r = rig({ cfg: { compactionsLog: "/nonexistent-dir/x/compactions.log" } });
+  const r = rig({ env: { PCIC_COMPACTIONS_LOG: "/nonexistent-dir/x/compactions.log" } });
   await idleAgent(r, "be", { labels: BACKEND, ...used(210000) }); await r.run();
   assert.deepEqual(texts(r), [RECORDS_TEXT, KEEP]); assert.ok(r.logs.some((l) => /compactions log write failed/.test(l)));
   r.cleanup();

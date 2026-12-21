@@ -97,7 +97,7 @@ export function createPcic(deps: Deps) {
   };
   /** R63: one JSON line per compaction for the observer. A failure to write is never fatal. */
   const writeCompactionLog = (rec: Record<string, unknown>) => {
-    try { appendFileSync(cfg.compactionsLog, JSON.stringify({ ts: new Date(now()).toISOString(), ...rec }) + "\n"); } catch (e) { log(`pcic: compactions log write failed (${(e as NodeJS.ErrnoException)?.code ?? "error"})`); }
+    try { appendFileSync(env.PCIC_COMPACTIONS_LOG || cfg.compactionsLog,JSON.stringify({ ts: new Date(now()).toISOString(), ...rec }) + "\n"); } catch (e) { log(`pcic: compactions log write failed (${(e as NodeJS.ErrnoException)?.code ?? "error"})`); }
   };
   const onCompacted = (a: Agent) => {
     writeCompactionLog({ agent: a.id, before_tokens: a.tokens, after_tokens: null, trigger: a.trigger, background: a.bg, state: a.sf ? "file" : "none", ...(a.records ? { records: a.records } : {}) });
@@ -229,7 +229,8 @@ export function createPcic(deps: Deps) {
   const newJob = (a: Agent) => (anchor: number) => (a.job = { id: randomUUID(), anchor, sent: 0, ownSeen: 0, foreign: false, startedAt: now(), lastSendAt: 0, ownOutcome: null });
   /** After a foreign turn: log the size after a compaction, spot a manual one, and decide whether the size calls for a forced compaction. */
   async function afterTurn(a: Agent) {
-    const s = (() => { try { return handle(a.id).current(); } catch { return null; } })();
+    let s: Snap | null = null;
+    try { const h = handle(a.id); await h.refresh(); s = h.current(); } catch {}
     const used = num(s?.lastUsage?.contextWindowUsedTokens);
     const tok = used ? used : num(store.session(a.id)?.contextTokens) || null;
     a.turnsSince++; a.force = null;
