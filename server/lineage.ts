@@ -762,7 +762,7 @@ export function makeG12(d: G12Deps) {
     try { await h.refresh(); } catch { return; }
     const s = h.current();
     // r5 (Q3 nit i): a cleared seat whose agent errored or was archived would otherwise wait for its seed with no alarm
-    if (s && (s.archivedAt || s.status === "error")) alarm(st, `seed_agent_gone:${sp.nid}`, `pcic g12: ${sp.nid} still has no seed delivered and the agent is ${s.archivedAt ? "archived" : "in error"}; pcic cannot seed it`);
+    if (s && (s.archivedAt || s.status === "error") && !st.alerted.includes(`seed_agent_gone:${sp.nid}`)) { alarm(st, `seed_agent_gone:${sp.nid}`, `pcic g12: ${sp.nid} still has no seed delivered and the agent is ${s.archivedAt ? "archived" : "in error"}; pcic cannot seed it`); save(st); }
     if (!s || s.archivedAt || (s.status !== "idle" && s.status !== "closed") || s.activeTurn || a.turnStart !== null) return;
     let text: string | null = null;
     try { text = readFileSync(seedPath(st), "utf8"); } catch {}
@@ -775,7 +775,7 @@ export function makeG12(d: G12Deps) {
     // agent's timeline (by its message id or its exact text) was delivered; the mark is settled and nothing is sent again.
     const mid = `${MSG_PREFIX}g12seed-${safeName(sp.nid)}${wipeSuffix(sp.wipes)}`;
     const place0 = await seedPlace(a.id, sp.nid, mid, text);
-    if (place0 === "unknown") { unreadable(st, sp.nid); return; } // r5: the timeline could not be read: send nothing, retry on the next tick
+    if (place0 === "unknown") { unreadable(st, sp.nid); save(st); return; } // r5: the timeline could not be read: send nothing, retry on the next tick
     if (place0 !== "absent") { st.seedPending = null; st.streak = 0; hist(a.id, "g12_seed_already_delivered", sp.nid); save(st); return; }
     // r2 D3: seed only a context that was cleared. With no proof of a session change since the clear started (a crash before /clear
     // reached Paseo, or a /clear whose new session has no record yet), /clear is sent again first: clearing an already empty session is harmless.

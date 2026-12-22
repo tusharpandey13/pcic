@@ -596,6 +596,7 @@ test("g12-R73 T116 r5 Q2a: the timeline read throws once in deliver, and once in
   r.r.paseo.dedup = true; r.r.paseo.refetchFaults.push("throw");
   const b = texts(r).length; await sweep(r);
   assert.equal(texts(r).length, b, "unreadable: no /clear, no seed");
+  assert.equal(readFileSync(r.alarms, "utf8").split("\n").filter((l) => l.includes("seed_unreadable")).length, 1, "the alarm key is saved by resend");
   await sweep(r);
   assert.equal(seedSends(r).length, 1); assert.equal(stateOf(r).seedPending, null);
   assert.deepEqual(seedAttempts(r).filter((x) => /-w\d+$/.test(x)), []);
