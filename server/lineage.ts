@@ -18,7 +18,7 @@ export const LINEAGE_LABEL = "ens/lineage";
 const PARENT_LABEL = "paseo.parent-agent-id";
 export const G12_DEFAULTS = {
   enabled: false, tokens: 300000, wall_minutes: 120, turns: 60, defer_minutes: 15, action: "respawn" as "respawn" | "compact",
-  park_after: 3, seed_cap_bytes: 96 * 1024, seeding_ms: 60000, clear_timeout_s: 120, cmd_timeout_ms: 30000,
+  park_after: 3, seed_cap_bytes: 32 * 1024, seeding_ms: 60000, clear_timeout_s: 120, cmd_timeout_ms: 30000,
   ens_bin: "ens", ens_dir: "" as string, awt_bin: "awt", git_bin: "git",
   lineage_log: "" as string, // default $PCIC_HOME/lineage.jsonl
   seeding_dir: SEEDING_DIR, alarm_inbox: join(SENTINEL_DATA, "shared", "alarm-inbox.jsonl"),
@@ -75,6 +75,8 @@ export interface LineageState {
   relabelled?: boolean;
   /** g12-R71: the instance whose seat notice was sent. */
   seatNoticed?: number;
+  /** G1.CLEAR: when the parent was last alarmed about a refusal, per reason (once per 6 h); kept across a clear. */
+  parentAlarmAt?: Record<string, number>;
 }
 export type Effects = (awtDir: string | null) => Promise<"none" | "begun" | "unknown">;
 /** Kept for tests that want the fail-safe answer: "unknown" blocks a clear. */
@@ -172,6 +174,19 @@ const OPEN_ITEM = new Set(["queued", "sent"]);
 const TAP_KIND = new Set(["identity", "root_host"]);
 const SENTINEL_TERMINAL = "'met','missed','exhausted','cancelled','dropped','replaced','orphaned','failed','sent','done'";
 
+/** G1.CLEAR (spec item 5): the newest section of a handoff (from its last heading line) under a `[handoff cut: <path>]` line, written to the seeding dir. Null when it cannot be written. */
+export function cutHandoff(path: string, dir: string, lineage: string, n: number): string | null {
+  try {
+    const lines = readFileSync(path, "utf8").split("\n");
+    let from = 0;
+    for (let i = lines.length - 1; i > 0; i--) if (/^#{1,6}\s/.test(lines[i])) { from = i; break; }
+    const out = join(dir, `${safeName(lineage)}-${n}.handoff-cut.md`);
+    mkdirSync(dirname(out), { recursive: true });
+    writeFileSync(out, `[handoff cut: ${path}]\n${lines.slice(from).join("\n")}`);
+    return out;
+  } catch { return null; }
+}
+
 export function makeG12(d: G12Deps) {
   const busy = new Set<string>(); // agent ids with a clear (or its seed turn) in flight in this process
   const idling = new Set<string>(); // g12-R70: agent ids whose idle checkpoint turn is in flight
@@ -215,13 +230,25 @@ export function makeG12(d: G12Deps) {
     const lid = String(ev.lineage_id ?? "");
     if (!isEnsLineage(lid)) { noteNonEns(String(ev.agent_id ?? lid), lid); return; }
     const f = logPath(); mkdirSync(dirname(f), { recursive: true }); appendFileSync(f, JSON.stringify({ v: 3, ...ev }) + "\n"); };
-  const hist = (agent: string, event: string, reason?: string) => d.store.hist({ agent, event, reason });
+  const hist = (agent: string, event: string, reason?: string, extra: Record<string, unknown> = {}) => d.store.hist({ agent, event, reason, ...extra });
   const alarm = (st: LineageState, key: string, text: string) => {
     if (st.alerted.includes(key)) return;
     st.alerted.push(key);
     try { const f = g().alarm_inbox; mkdirSync(dirname(f), { recursive: true }); appendFileSync(f, JSON.stringify({ ts: d.now(), source: "pcic-g12", key: `g12:${st.lineage}:${key}`, state: "open", text }) + "\n"); } catch { d.log("pcic: g12 alarm write failed"); }
   };
-  const refuse = (st: LineageState, why: string) => { if (!st.refused.includes(why)) { st.refused.push(why); hist(st.agentId, "g12_refused", why); } };
+  // G1.CLEAR: a refusal is loud. One message to the seat's parent per seat per reason per 6 h, naming the reason and the fix; the existing say() route.
+  const parents = new Map<string, string>(); // agent id -> parent agent id (label paseo.parent-agent-id), noted whenever the agent is seen
+  const noteParent = (a: { id: string; labels?: Record<string, string> }) => { const pid = a.labels?.[PARENT_LABEL]; if (pid) parents.set(a.id, pid); };
+  const REFUSE_FIX = (why: string): string => why === "ens_unavailable"
+    ? "append TaskAdded <G>.SEAT and TaskStarted <G>.SEAT/r<n> runner=seat brief=<path in ENS_DIR>"
+    : why.endsWith("effect_unknown") ? "awt dir/awt writes unavailable, see CH-20261223-7" : "see the pcic history line for this agent";
+  const refuse = (st: LineageState, why: string) => {
+    if (!st.refused.includes(why)) { st.refused.push(why); hist(st.agentId, "g12_refused", why); }
+    const pid = parents.get(st.agentId), key = `refused:${why}`, t = d.now();
+    if (!pid || t - (st.parentAlarmAt?.[key] ?? -Infinity) < 6 * 3600e3) return;
+    (st.parentAlarmAt ??= {})[key] = t;
+    void d.sender.say(pid, `[pcic g12] seat ${st.lineage} (agent ${st.agentId}) cannot clear: ${why}. Fix: ${REFUSE_FIX(why)}`, `${MSG_PREFIX}g12refuse-${safeName(st.lineage)}-${safeName(why)}-${t}`).catch(() => false);
+  };
 
   // ---- g12-R58: per-turn sums ---------------------------------------------------------------------------
   async function account(st: LineageState) {
@@ -283,6 +310,7 @@ export function makeG12(d: G12Deps) {
 
   async function turnEnd(a: AgentView, snap: Snap | null): Promise<void> {
     if (busy.has(a.id)) return;
+    noteParent(a);
     const lineage = lineageOf(a);
     if (!isEnsLineage(lineage)) noteNonEns(a.id, lineage);
     const t = d.now();
@@ -588,6 +616,11 @@ export function makeG12(d: G12Deps) {
         } else {
           st.seedPending = null; st.streak = 0;
           hist(a.id, "g12_respawned", f?.reason ?? "resend");
+          // G1.CLEAR measurement: the context after the seed turn, the first turn of the new instance; over 80K is flagged
+          try {
+            const h2 = d.paseo()?.agents.ref(a.id);
+            if (h2) { await h2.refresh(); const used = Number(h2.current()?.lastUsage?.contextWindowUsedTokens); if (Number.isFinite(used) && used > 0) hist(a.id, "g12_after", used > 80000 ? "over_80k" : undefined, { lineage: st.lineage, tokens_after: used }); }
+          } catch { /* measurement only */ }
         }
       } finally { save(st); unlock(st); busy.delete(a.id); }
     })();
@@ -635,6 +668,11 @@ export function makeG12(d: G12Deps) {
         // g12-R72: the seed is composed before anything changes; a seat passes this instance's handoff file
         const r = await ens(["seed", st.lineage, "--instance", String(next), ...(seat && handoff ? ["--handoff", handoff] : [])]);
         seed = r.code === 0 ? r.out : "";
+        // G1.CLEAR (spec item 5): over the cap, a seat's handoff is cut to its newest section, with a `[handoff cut: <path>]` line; typed state stays.
+        if (seat && handoff && r.code === 0 && Buffer.byteLength(seed) > c.seed_cap_bytes) {
+          const cut = cutHandoff(handoff, c.seeding_dir, st.lineage, next);
+          if (cut) { const r2 = await ens(["seed", st.lineage, "--instance", String(next), "--handoff", cut]); if (r2.code === 0 && r2.out.trim()) { r.err = `${r.err ?? ""}\n${r2.err ?? ""}`; seed = r2.out; r.code = 0; } }
+        }
         // g12-R72: ens flags a secret it kept out of the seed on stderr; each flag line goes to the lineage log verbatim (it never holds the secret)
         (r.err ?? "").split("\n").filter((l) => l.startsWith("ens: alarm secret-in-seed ")).forEach((line, i) =>
           row({ event_id: `${instanceId(st.lineage, next)}:seed_alarm:${d.now()}:${i}`, kind: "seed_alarm", event: "seed_alarm", lineage_id: st.lineage, lineage: st.lineage, instance: instanceId(st.lineage, next), agent_id: a.id, line, at: new Date(d.now()).toISOString() }));
@@ -670,13 +708,15 @@ export function makeG12(d: G12Deps) {
       row({ event_id: `${nid}:start`, kind: "instance_start", lineage_id: st.lineage, instance_id: nid, prev_instance_id: instanceId(st.lineage, st.n), agent_id: a.id,
         trait_set: st.traitSet, start: new Date(d.now()).toISOString(), action: c.action, seed_sha256: seed ? sha256(seed) : null, seed_bytes: Buffer.byteLength(seed), trait_sha256: null });
       if (f.line !== undefined && !st.acted.includes(f.line)) st.acted.push(f.line);
+      const tokensBefore = st.contextTokens;
       const prevN = st.n, prevSession = st.session ?? rec?.sessionId ?? null;
-      Object.assign(st, fresh(st.lineage, a.id, next, d.now(), st.traitSet), { streak: st.streak, reqSince: st.reqSince, acted: st.acted.slice(-50), alerted: [], parked: false, prevSession, lastEnd: st.lastEnd, idleAnchor: st.idleAnchor });
+      Object.assign(st, fresh(st.lineage, a.id, next, d.now(), st.traitSet), { streak: st.streak, reqSince: st.reqSince, acted: st.acted.slice(-50), alerted: [], parked: false, prevSession, lastEnd: st.lastEnd, idleAnchor: st.idleAnchor, parentAlarmAt: st.parentAlarmAt });
       if (c.action === "respawn") { // g12-R73: the seed is saved, and marked pending, in the same write that opens the new instance, before /clear
         atomicWrite(seedPath(st), message);
         st.seedPending = { nid, sha: sha256(message), at: d.now(), tries: 0 };
       }
       save(st);
+      if (c.action === "respawn") hist(a.id, "g12_seed", undefined, { lineage: st.lineage, bytes: Buffer.byteLength(message), tokens_before: tokensBefore }); // G1.CLEAR measurement
       d.cleared?.(a.id); // before the send: the turn ends of /clear and the seed see the size drop as G12's, not as a manual /compact
       if (c.action !== "respawn") {
         const out = await d.sender.compact(a.id, c.clear_timeout_s, `${MSG_PREFIX}g12compact-${safeName(nid)}`);
@@ -734,6 +774,7 @@ export function makeG12(d: G12Deps) {
   }
   async function tickOne(a: AgentView): Promise<void> {
     if (busy.has(a.id) || idling.has(a.id)) return;
+    noteParent(a);
     const st = load(lineageOf(a));
     if (!st || st.agentId !== a.id || st.killed) return;
     if (st.seedPending) { await resend(a, st); return; }
@@ -871,6 +912,7 @@ export function makeG12(d: G12Deps) {
     if (!on() || !isSeat(a.labels) || !d.paseo()) return "off";
     if (busy.has(a.id) || idling.has(a.id)) return "taken";
     if (d.recordsLatched?.(a.id)) return "refused"; // G12.P7L r2: the one records turn for this compaction was already sent
+    noteParent(a);
     const lineage = lineageOf(a);
     let verdict: "taken" | "refused" = "refused";
     await serial(a.id, async () => {

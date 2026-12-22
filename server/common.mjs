@@ -109,13 +109,13 @@ export function createExcl(path) {
   try { closeSync(openSync(path, "wx")); return true; } catch (e) { if (e?.code === "EEXIST") return false; throw e; }
 }
 
-const FIELDS = ["agent", "event", "reason", "tokens", "pre", "post", "mode", "ms", "choice", "always", "trigger", "bg"];
+const FIELDS = ["agent", "event", "reason", "tokens", "pre", "post", "mode", "ms", "choice", "always", "trigger", "bg", "lineage", "bytes", "tokens_before", "tokens_after"];
 const failed = new Set();
 /** R40: one JSON line per event, whitelisted fields only (no prompt, reply, path or cwd), rotated at 5 MB. A failure is logged once and changes nothing. */
 export function record(home, ev, { now = Date.now(), log = (m) => { process.stderr.write(m + "\n"); } } = {}) {
   try {
     const line = { v: 1, at: new Date(now).toISOString() };
-    for (const f of FIELDS) if (ev[f] !== undefined && ev[f] !== null) line[f] = f === "agent" || f === "event" || f === "reason" || f === "mode" || f === "choice" || f === "trigger" ? String(ev[f]).slice(0, 200) : f === "always" ? !!ev[f] : ev[f];
+    for (const f of FIELDS) if (ev[f] !== undefined && ev[f] !== null) line[f] = f === "agent" || f === "event" || f === "reason" || f === "mode" || f === "choice" || f === "trigger" || f === "lineage" ? String(ev[f]).slice(0, 200) : f === "always" ? !!ev[f] : ev[f];
     const p = join(home, "history.jsonl");
     mkdirSync(home, { recursive: true });
     try { if (statSync(p).size > 5 * 1024 * 1024) renameSync(p, p + ".1"); } catch (e) { if (e?.code !== "ENOENT") throw e; }
