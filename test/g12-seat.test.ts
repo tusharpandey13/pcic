@@ -523,6 +523,7 @@ test("g12-R73 T113 r3 queue order self-check: a seed that is not the first messa
   a.r.cleanup();
   // (b) the seed lands before /clear (Paseo did not keep the order): it is wiped, so the next tick clears again and re-seeds
   const b = await seatRig();
+  b.r.paseo.dedup = true; // r4: like Paseo 0.20.1, a message id already accepted is not delivered again
   const ref = b.r.paseo.agents.ref; let release!: () => void; const gate = new Promise<void>((ok) => (release = ok)); let first = true;
   b.r.paseo.agents.ref = (id: string) => { const h = ref(id); return { ...h, run: async (text: string, o?: Record<string, unknown>) => {
     if (text === "/clear" && first) { first = false; await gate; return h.run(text, o); }
@@ -537,7 +538,49 @@ test("g12-R73 T113 r3 queue order self-check: a seed that is not the first messa
   const after = texts(b).filter((x) => x === "/clear" || x.startsWith(SEED.trimEnd()));
   assert.deepEqual(after.slice(2).map((x) => x.slice(0, 6)), ["/clear", SEED.slice(0, 6)], "cleared again, then seeded");
   assert.equal(stateOf(b).seedPending, null);
+  const seedIds = b.r.paseo.sent.filter((x) => x.text.startsWith(SEED.trimEnd())).map((x) => String(x.opts?.messageId));
+  assert.equal(new Set(seedIds).size, 2, "r4: the re-sent seed has a fresh message id"); assert.match(seedIds[1], /-w1$/);
   b.r.cleanup();
+});
+/** Every /clear waits until the seed behind it has run: the seed always lands first and is wiped (a persistent ordering fault). */
+function seedAlwaysFirst(s: S): void {
+  const ref = s.r.paseo.agents.ref; let release: (() => void) | null = null;
+  s.r.paseo.agents.ref = (id: string) => { const h = ref(id); return { ...h, run: async (text: string, o?: Record<string, unknown>) => {
+    if (text === "/clear") { await new Promise<void>((ok) => { release = ok; }); return h.run(text, o); }
+    if (o?.activeTurnBehavior === "queue") { const r = h.run(text, o); (release as (() => void) | null)?.(); return r; }
+    return h.run(text, o);
+  } }; };
+}
+test("g12-R73 T114 r4 Q3: under Paseo's receipt dedup a wiped seed is re-sent under a fresh id (-w<k>) and a fresh /clear id; the alarm key is per wipe; wipes count toward parking", async () => {
+  const s = await seatRig();
+  s.r.paseo.dedup = true; seedAlwaysFirst(s);
+  await s.r.turn(ID); await announce(s); await sweep(s);
+  assert.equal(stateOf(s).seedPending.wipes, 1);
+  for (let i = 0; i < 8; i++) await sweep(s);
+  const sent = s.r.paseo.sent;
+  const seedIds = sent.filter((x) => x.text.startsWith(SEED.trimEnd())).map((x) => String(x.opts?.messageId));
+  const clearIds = sent.filter((x) => x.text === "/clear").map((x) => String(x.opts?.messageId));
+  assert.equal(new Set(seedIds).size, seedIds.length, "no seed message id is sent twice (a repeat would be dropped by Paseo)");
+  assert.equal(new Set(clearIds).size, clearIds.length, "no /clear message id is sent twice");
+  assert.ok(seedIds.length >= 2 && /-w1$/.test(seedIds[1]));
+  assert.equal(stateOf(s).parked, true, "a persistent wipe parks the lineage");
+  assert.ok(ev(s).filter((e) => e === "g12_failed:seed_wiped").length >= 3);
+  const keys = (stateOf(s).alerted as string[]).filter((k) => k.startsWith("seed_not_first:"));
+  assert.equal(new Set(keys).size, keys.length); assert.ok(keys.every((k) => /:w\d+$/.test(k)), "one alarm key per instance and wipe count");
+  const n = readLineageLog(s.log).filter((x) => x.event === "seed_alarm").length, sentN = s.r.paseo.sent.length;
+  for (let i = 0; i < 4; i++) await sweep(s);
+  assert.equal(readLineageLog(s.log).filter((x) => x.event === "seed_alarm").length, n, "parked: no further alarms");
+  assert.equal(s.r.paseo.sent.length, sentN, "parked: nothing sent");
+  s.r.cleanup();
+});
+test("g12-R73 T115 r4 Q4a: the seed_stale_context alarm says no seed was delivered and no session change was recorded", async () => {
+  const s = await seedRefused();
+  await s.r.turn(ID, { text: "ZQX-PROMPT the owner talks to the old context" });
+  await sweep(s);
+  const text = readFileSync(s.alarms, "utf8");
+  assert.match(text, /no seed delivered and no session change recorded/);
+  assert.match(text, /Check whether the context was cleared/);
+  s.r.cleanup();
 });
 
 // ---- g12-R74, g12-R75 ------------------------------------------------------------------------------------------

@@ -106,6 +106,8 @@ export class FakePaseo implements PaseoLike {
   onSend: (id: string, text: string) => Promise<void> | void = () => {};
   onTurnEnd: (id: string, text: string, outcome: any) => Promise<void> | void = () => {};
   /** While true, waiting turns block until release(). `active` counts turns in flight. */
+  /** r4: like Paseo 0.20.1 message-receipts: a message id already accepted for an agent is accepted again but not delivered (no timeline row, no turn). Off by default. */
+  dedup = false; completedIds = new Set<string>();
   hold = false; active = 0; maxActive = 0; gates: (() => void)[] = []; sendTimes: number[] = []; onRefresh: (id: string) => void = () => {}; outcomeKind: "failed" | "canceled" = "failed";
   /** Real Paseo dispatches turn_started before it records the prompt: with lateEcho the user_message lands after turn.before. */
   lateEcho = false;
@@ -126,8 +128,13 @@ export class FakePaseo implements PaseoLike {
   };
   private handle(id: string): Handle {
     const a = () => this.agents_.get(id) as FakeAgent;
-    const record = async (text: string, opts?: Record<string, unknown>) => {
+    const record = async (text: string, opts?: Record<string, unknown>): Promise<boolean> => {
       if (this.sendThrows) throw new Error("send refused");
+      if (this.dedup && typeof opts?.messageId === "string") {
+        const key = `${id}\u0000${opts.messageId}`;
+        if (this.completedIds.has(key)) return true; // accepted, not delivered
+        this.completedIds.add(key);
+      }
       if (this.dropCompactInstruction && text.startsWith("/compact ")) text = "/compact"; // the instruction text is lost on the way
       this.sent.push({ id, text, opts }); this.sendTimes.push(this.now()); this.active++; this.maxActive = Math.max(this.maxActive, this.active);
       const turnId = `own-${this.sent.length}`;
@@ -135,7 +142,9 @@ export class FakePaseo implements PaseoLike {
       if (!this.lateEcho) this.say(id, "user_message", text, mid, turnId);
       await this.onSend(id, text);
       if (this.lateEcho) this.say(id, "user_message", text, mid, turnId);
+      return false;
     };
+    let lastDup = false;
     const waiting = async (text: string) => {
       if (this.runStatus === "never") return new Promise<never>(() => {});
       if (this.hold) await new Promise<void>((r) => this.gates.push(r));
@@ -149,9 +158,9 @@ export class FakePaseo implements PaseoLike {
       id,
       refresh: async () => { if (this.refreshThrows) throw new Error("refresh"); this.onRefresh(id); seen = true; return null; },
       current: () => (seen && a() ? a().snap : null),
-      send: async (text, o) => { await record(text, o); last = text; },
-      run: async (text, o) => { await record(text, o); return waiting(text); },
-      waitForFinish: async () => waiting(last),
+      send: async (text, o) => { lastDup = await record(text, o); last = text; },
+      run: async (text, o) => { if (await record(text, o)) return { status: "idle", error: null, code: this.failCode }; return waiting(text); },
+      waitForFinish: async () => (lastDup ? { status: "idle", error: null, code: this.failCode } : waiting(last)),
       archive: async () => { if (this.archiveThrows) throw new Error("archive"); this.archived.push(id); return { archivedAt: "x" }; },
       timeline: { refetch: async () => ({ entries: a().page }) },
     };

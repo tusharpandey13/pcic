@@ -57,7 +57,9 @@ export interface Fired {
   /** g12-R70: the idle checkpoint turn is in flight; no tick acts on this request meanwhile. */
   pending?: boolean;
 }
-export interface SeedPending { nid: string; sha: string; at: number; tries: number }
+/** `wipes` (r4): how often the seed was delivered and then wiped by a later /clear. Each re-send uses a fresh message id (`-w<k>`), because Paseo drops a re-sent id whose receipt is completed. */
+export interface SeedPending { nid: string; sha: string; at: number; tries: number; wipes?: number }
+const wipeSuffix = (k: number | undefined): string => (k ? `-w${k}` : "");
 export interface LineageState {
   lineage: string; agentId: string; n: number; start: number; turns: number; cursor: number; session: string | null; traitSet: string;
   tokens: { input: number; output: number; cache_read: number; cache_write: number }; cost: number; contextTokens: number | null;
@@ -536,8 +538,9 @@ export function makeG12(d: G12Deps) {
   /** Sends the saved seed (queued behind `/clear` when `clearP` is given) and settles `seedPending` once its turn ran. Holds `busy` until then. */
   function deliver(a: AgentView, st: LineageState, text: string, nid: string, clearP: Promise<Outcome> | null, f: Fired | null): Promise<void> {
     const c = g();
-    const mid = `${MSG_PREFIX}g12seed-${safeName(nid)}`;
+    const mid = `${MSG_PREFIX}g12seed-${safeName(nid)}${wipeSuffix(st.seedPending?.wipes)}`;
     const seedP = d.sender.queueTurn ? d.sender.queueTurn(a.id, text, c.seed_turn_max_s, mid) : d.sender.say(a.id, text, mid).then((ok): Outcome => (ok ? { kind: "completed" } : { kind: "send_failed" }));
+    let place: "first" | "not_first" | "absent" = "first";
     return (async () => {
       try {
         if (clearP) {
@@ -559,12 +562,19 @@ export function makeG12(d: G12Deps) {
           row({ event_id: `${nid}:seed_send_failed:${st.seedPending?.tries ?? 0}`, kind: "seed_send_failed", lineage_id: st.lineage, instance_id: nid, agent_id: a.id, at: new Date(d.now()).toISOString() });
           if (st.seedPending) st.seedPending.tries++;
           failed(st, "seed_send_failed"); // seedPending stays: the next tick re-sends it, byte for byte, under the same message id
-        } else if ((await seedPlace(a.id, nid, mid, text)) !== "first") {
+        } else if ((place = await seedPlace(a.id, nid, mid, text)) !== "first") {
           // r3: the seed must be the first user message after the clear. Paseo 0.20.1 does not order two sends from one client
           // (websocket-server.js dispatches each without awaiting the one before), so the seed can land before /clear (and be wiped) or
           // behind another message. Keep seedPending: the next tick re-sends it when it is not in the cleared session.
-          row({ event_id: `${nid}:seed_alarm:not_first:${d.now()}`, kind: "seed_alarm", event: "seed_alarm", lineage_id: st.lineage, lineage: st.lineage, instance: nid, agent_id: a.id, line: "pcic: the seed is not the first user message after /clear", at: new Date(d.now()).toISOString() });
-          alarm(st, `seed_not_first:${nid}:${d.now()}`, `pcic g12: the seed of ${nid} was not the first message of the cleared session; pcic re-checks and re-sends it if it is missing`);
+          // r4: "absent" here means the seed turn ran and its text is not after the clear: it was wiped. Paseo 0.20.1 drops a re-sent
+          // message id once its receipt is completed, so the re-send gets a fresh id (-w<k>); the wipe counts toward parking, and the
+          // alarm key is per instance and wipe count (never per tick).
+          const wiped = place === "absent" && !!st.seedPending;
+          if (wiped && st.seedPending) st.seedPending.wipes = (st.seedPending.wipes ?? 0) + 1;
+          const k = st.seedPending?.wipes ?? 0;
+          row({ event_id: `${nid}:seed_alarm:not_first:${wiped ? "w" + k : place}`, kind: "seed_alarm", event: "seed_alarm", lineage_id: st.lineage, lineage: st.lineage, instance: nid, agent_id: a.id, line: "pcic: the seed is not the first user message after /clear", at: new Date(d.now()).toISOString() });
+          alarm(st, `seed_not_first:${nid}:${wiped ? "w" + k : place}`, `pcic g12: the seed of ${nid} was not the first message of the cleared session; pcic re-checks and re-sends it if it is missing`);
+          if (wiped) failed(st, "seed_wiped");
         } else {
           st.seedPending = null; st.streak = 0;
           hist(a.id, "g12_respawned", f?.reason ?? "resend");
@@ -753,7 +763,7 @@ export function makeG12(d: G12Deps) {
     }
     // r2 D4: idempotent without relying on Paseo's message-id dedup (and the CLI path has no message id): a seed already in the
     // agent's timeline (by its message id or its exact text) was delivered; the mark is settled and nothing is sent again.
-    const mid = `${MSG_PREFIX}g12seed-${safeName(sp.nid)}`;
+    const mid = `${MSG_PREFIX}g12seed-${safeName(sp.nid)}${wipeSuffix(sp.wipes)}`;
     if ((await seedPlace(a.id, sp.nid, mid, text)) !== "absent") { st.seedPending = null; st.streak = 0; hist(a.id, "g12_seed_already_delivered", sp.nid); save(st); return; }
     // r2 D3: seed only a context that was cleared. With no proof of a session change since the clear started (a crash before /clear
     // reached Paseo, or a /clear whose new session has no record yet), /clear is sent again first: clearing an already empty session is harmless.
@@ -763,7 +773,7 @@ export function makeG12(d: G12Deps) {
     // live (Paseo restarted before /clear ran and the owner talked to it). A /clear would wipe those turns; leave it and raise an alarm.
     if (!cleared && st.turns > 0) {
       row({ event_id: `${sp.nid}:seed_stale_context`, kind: "seed_stale_context", lineage_id: st.lineage, instance_id: sp.nid, agent_id: a.id, turns: st.turns, at: new Date(d.now()).toISOString() });
-      alarm(st, `seed_stale_context:${sp.nid}`, `pcic g12: ${sp.nid} was never cleared and the agent has worked since; pcic sent no /clear and no seed. It runs on its old context; announce a safe point again`);
+      alarm(st, `seed_stale_context:${sp.nid}`, `pcic g12: ${sp.nid} has no seed delivered and no session change recorded, and the agent has worked since; pcic sent no /clear and no seed. Check whether the context was cleared; announce a safe point again`);
       st.seedPending = null; save(st); return;
     }
     // r3: the idle check again after the awaits above, with no await from here to the send
@@ -772,14 +782,16 @@ export function makeG12(d: G12Deps) {
     if (!s2 || s2.archivedAt || (s2.status !== "idle" && s2.status !== "closed") || s2.activeTurn || a.turnStart !== null) return;
     if (!lock(st)) return;
     busy.add(a.id);
-    hist(a.id, "g12_seed_resend", cleared ? "seed" : "clear_and_seed");
-    let clearP: Promise<Outcome> | null = null;
-    if (!cleared) {
-      signal(a.id, d.now() + g().clear_timeout_s * 1000 + g().seeding_ms);
-      d.cleared?.(a.id);
-      clearP = d.sender.turn(a.id, "/clear", g().clear_timeout_s, `${MSG_PREFIX}g12clear-${safeName(sp.nid)}-r${sp.tries + 1}`);
-    } else signal(a.id, d.now() + 2 * g().seeding_touch_ms);
-    track(deliver(a, st, text, sp.nid, clearP, null));
+    try { // r4: a synchronous throw before deliver() owns the release must not leak busy and the lock
+      hist(a.id, "g12_seed_resend", cleared ? "seed" : "clear_and_seed");
+      let clearP: Promise<Outcome> | null = null;
+      if (!cleared) {
+        signal(a.id, d.now() + g().clear_timeout_s * 1000 + g().seeding_ms);
+        d.cleared?.(a.id);
+        clearP = d.sender.turn(a.id, "/clear", g().clear_timeout_s, `${MSG_PREFIX}g12clear-${safeName(sp.nid)}-r${sp.tries + 1}${wipeSuffix(sp.wipes)}`);
+      } else signal(a.id, d.now() + 2 * g().seeding_touch_ms);
+      track(deliver(a, st, text, sp.nid, clearP, null));
+    } catch (e) { unlock(st); busy.delete(a.id); throw e; }
   }
   /**
    * r2 D4, r3: where the seed is in the agent's timeline, counted from the latest `/clear` pcic sent for this instance (its message id
@@ -795,7 +807,8 @@ export function makeG12(d: G12Deps) {
     if (!Array.isArray(entries)) return "absent";
     const users = entries.map((e: any) => e?.item).filter((i: any) => i?.type === "user_message");
     const idOf = (i: any) => pcicMessageId(i) ?? (typeof i.messageId === "string" ? i.messageId : null);
-    const isSeed = (i: any) => idOf(i) === mid || i.text === text;
+    const seedBase = mid.replace(/-w\d+$/, ""); // r4: the seed of any wipe count (-w<k>) is this instance's seed
+    const isSeed = (i: any) => { const x = idOf(i); return x === seedBase || (typeof x === "string" && x.startsWith(`${seedBase}-w`)) || i.text === text; };
     let clearAt = -1;
     const base = `${MSG_PREFIX}g12clear-${safeName(nid)}`;
     users.forEach((i: any, j: number) => { const x = String(idOf(i) ?? ""); if (x === base || x.startsWith(`${base}-r`)) clearAt = j; });
