@@ -328,3 +328,26 @@ test("T5 an agent first seen at a turn hook whose refresh fails is still tracked
   const r = rig(); r.paseo.add("a"); await r.pcic.start(r.paseo); r.paseo.agents_.delete("a"); r.paseo.add("b"); r.paseo.refreshThrows = true;
   await r.turn("b"); assert.equal(r.pcic.state("b")!.state, "idle_wait"); assert.ok(!r.logs.some((l) => l.includes("failed")), r.logs.join()); r.cleanup();
 });
+
+// ---- CH-20261222-51: the safe-point request as an agent tool ---------------------------------------------------
+test("T3b pcic_compact_me: claude agents get the tool; it writes the request for the calling agent only, from the tool context, with a clear error when there is none", async () => {
+  const r = rig();
+  const cx = (id: string | null) => ({ agent: id === null ? {} : agentPayload(id), paseo: {}, signal: new AbortController().signal });
+  const open = async (provider: string, tools: any[] = []) => r.call("agent.open.before", { request: { agentId: `a_${provider}`, provider, cwd: "/tmp/parsekit", labels: {}, env: {}, tools } });
+  assert.equal(await open("pi"), undefined, "non-claude agents are left alone");
+  const res = await open("claude", [{ name: "other" }]);
+  assert.deepEqual(res.tools.map((t: any) => t.name), ["other", "pcic_compact_me"]);
+  assert.equal((await open("claude", res.tools)).tools.length, 2, "reopening adds no second copy");
+  const tool = res.tools.find((t: any) => t.name === "pcic_compact_me");
+  const f = (id: string) => join(r.t.home, "requests", `${id}.json`);
+  const out = await tool.execute({ agent: "someone_else" }, cx("agt_me")); // an argument naming another agent is ignored
+  assert.ok(!out.isError, out.text);
+  assert.equal(readJsonFile(f("agt_me")).at, T0);
+  assert.ok(!existsSync(f("someone_else")));
+  const none = await tool.execute({}, cx(null));
+  assert.equal(none.isError, true); assert.match(none.text, /^pcic_compact_me failed: no calling agent id/);
+  writeFileSync(join(r.t.home, "requests"), "x"); // the requests dir cannot be made: the failure is one clear line
+  const bad = await tool.execute({}, cx("agt_other"));
+  assert.equal(bad.isError, true); assert.match(bad.text, /^pcic_compact_me failed: could not write/); assert.ok(!bad.text.includes("\n"));
+  r.cleanup();
+});

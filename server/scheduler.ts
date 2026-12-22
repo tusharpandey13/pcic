@@ -10,7 +10,9 @@ import { PAUSE_CODES, RECORDS_GRACE_MS, RECORDS_LATCH_MS, RECORDS_TEXT, SEAT_SOF
 import { runForced, runJob } from "./job.js";
 import { makeCards, type CardChoice } from "./card.js";
 import { cardsDir } from "./card.mjs";
-import { makeG12, type Effects } from "./lineage.js";
+import { makeG12, writeSelfRequest, type Effects } from "./lineage.js";
+import { z } from "zod";
+import { defineAgentTool } from "@getpaseo/plugin/server";
 
 export type State = "untracked" | "active" | "idle_wait" | "queued" | "checkpoint" | "compact" | "done" | "skipped";
 export interface Job { id: string; anchor: number; sent: number; ownSeen: number; foreign: boolean; startedAt: number; lastSendAt: number; ownOutcome: { code: string } | null }
@@ -224,6 +226,20 @@ export function createPcic(deps: Deps) {
     return first !== null && !/^\s*(<paseo-message\b|\[agent\])/.test(first.text);
   }
 
+  /** The agent's own safe-point request as a tool (same file as `pcic compact-me`). The agent id is the calling agent's, taken from the tool-call context, never from an argument. */
+  const compactMeTool = defineAgentTool({
+    name: "pcic_compact_me",
+    title: "pcic compact me",
+    description: "Request your own safe-point clear and reseed: call it as the last action of a turn, after your handoff is written and recorded (awt_ref kind handoff). It takes effect at your next turn end when the guards pass.",
+    input: z.object({}),
+    async execute(_input, context) {
+      const id = context?.agent?.id;
+      if (typeof id !== "string" || !id) return { text: "pcic_compact_me failed: no calling agent id in the tool context", isError: true };
+      try { writeSelfRequest(home, id, now()); } catch (e) { return { text: `pcic_compact_me failed: could not write the request (${String((e as Error)?.message ?? e).split("\n")[0].slice(0, 160)})`, isError: true }; }
+      return { text: "compact-me recorded: pcic clears and reseeds this session at the next turn end, when the guards pass" };
+    },
+  });
+
   const hooks = {
     async "agent.open.before"({ request }: any, ctx: any) {
       if (ctx?.paseo) void startIfNeeded(ctx.paseo);
@@ -233,7 +249,7 @@ export function createPcic(deps: Deps) {
         const off = request.labels?.pcic === "off" || excluded({ id: request.agentId, cwd: request.cwd ?? "" });
         const env2: Record<string, string> = { ...request.env, PCIC_HOME: home };
         if (off) env2.PCIC_OFF = "1";
-        return { ...request, env: env2 };
+        return { ...request, env: env2, tools: [...(request.tools ?? []).filter((t: any) => t.name !== compactMeTool.name), compactMeTool] };
       } catch (e) { log("pcic: open.before failed"); return; }
     },
     async "agent.turn.before"({ agent, turnId }: any, ctx: any) {
