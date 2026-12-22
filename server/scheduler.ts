@@ -63,6 +63,7 @@ export function createPcic(deps: Deps) {
   const cards = makeCards({ home, env, now, cfg: () => cfg, store, log, paseo: () => paseo, sender });
   const g12 = makeG12({ home, env, now, cfg: () => cfg, store, log, paseo: () => paseo, sender, effects: deps.effects, timer, // g12-R58..R75, off unless g12.enabled
     markOwn: (id) => { const a = agents.get(id); if (a) a.g12Own++; },
+    unmarkOwn: (id) => { const a = agents.get(id); if (a && a.g12Own > 0) a.g12Own--; },
     idleRefused: (id, anchor) => { const a = agents.get(id); if (a && a.anchor === anchor) a.recordsDoneAnchor = anchor; },
     cleared: (id) => { const a = agents.get(id); if (a) a.g12Cleared = true; } });
   const watchers = new Set<FSWatcher>();

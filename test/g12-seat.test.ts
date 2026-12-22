@@ -3,7 +3,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { createPcic } from "../server/scheduler.js";
 import { composeAppended, fenceFor, isSeat, readLineageLog, writeSelfRequest } from "../server/lineage.js";
@@ -380,6 +380,94 @@ test("g12-R73 T104 the size drop after a G12 clear is logged in compactions.log 
   const log = readFileSync(join(s.r.t.dir, "compactions.log"), "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l));
   assert.deepEqual(log.map((l) => l.trigger), ["g12"]); assert.equal(log[0].before_tokens, 120000); assert.equal(log[0].after_tokens, 15000);
   s.r.cleanup();
+});
+
+// ---- r2 fixes (critic G12.P7crit-r1: D1..D6, N1, N2, N4) ----------------------------------------------------------
+test("g12-R69 T106 r2 D1: the owner's turn starts while ens seed runs: no /clear, no end/start rows, the request dropped with the quiet line", async () => {
+  const s = await seatRig();
+  s.tools.set("seed.sleep", "1");
+  await s.r.turn(ID); await announce(s);
+  const p = s.r.sweep();
+  await new Promise((ok) => setTimeout(ok, 400)); // ens seed is running
+  await s.r.call("agent.turn.before", { agent: { id: ID, provider: "claude", cwd: "/tmp/parsekit" }, turnId: "t-owner" });
+  await p; await s.r.run();
+  assert.ok(calls(s).some((c) => c.startsWith("ens seed")), "the seed was being composed");
+  assert.equal(texts(s).includes("/clear"), false); assert.deepEqual(readLineageLog(s.log).filter((x) => x.kind === "instance_end" || x.kind === "instance_start"), []);
+  assert.ok(ev(s).includes("g12_dropped:message_after_safe_point")); assert.equal(texts(s).filter((x) => x === SEAT_DROP_LINE).length, 1);
+  assert.equal(stateOf(s).fired, null); assert.equal(stateOf(s).n, 0); assert.ok(!stateOf(s).seedPending);
+  s.r.cleanup();
+});
+test("g12-R73 T107 r2 D2: a /clear that times out is not taken as 'not cleared': the seed is never withdrawn and is delivered", async () => {
+  const s = await seatRig();
+  const ref = s.r.paseo.agents.ref; let withdrawn = 0;
+  s.r.paseo.agents.ref = (id: string) => { const h = ref(id); return { ...h, queue: { withdraw: async () => { withdrawn++; } }, run: async (text: string, o?: Record<string, unknown>) => (text === "/clear" ? (await h.send(text, o), { status: "timeout" }) : h.run(text, o)) }; };
+  await s.r.turn(ID); await announce(s); await sweep(s);
+  assert.equal(withdrawn, 0);
+  assert.ok(readLineageLog(s.log).some((x) => x.kind === "clear_unconfirmed"));
+  assert.ok(texts(s).at(-1)!.startsWith(SEED.trimEnd()), "the seed was sent"); assert.equal(stateOf(s).seedPending, null);
+  s.r.cleanup();
+});
+test("g12-R73 T108 r2 D3/D4: resend seeds a cleared context only (no session change -> /clear first; changed -> seed only) and never twice (a seed in the timeline settles the mark)", async () => {
+  // (a) the seed send was refused and the session record shows a new session: the seed alone is re-sent
+  const a = await seatRig();
+  let n = 0; const base = a.r.paseo.onSend;
+  a.r.paseo.onSend = async (id, text) => { if (text === "/clear" && n++ === 0) a.r.paseo.sendThrows = true; await base(id, text); };
+  await a.r.turn(ID); await announce(a); await sweep(a);
+  a.r.paseo.sendThrows = false; const before = texts(a).length;
+  a.r.writeSession(ID, { sessionId: "sid-after-clear" });
+  await sweep(a);
+  assert.deepEqual(texts(a).slice(before).map((x) => x.slice(0, 12)), [SEED.slice(0, 12)], "seed only, no second /clear");
+  a.r.cleanup();
+  // (b) the same, but no evidence of a session change: /clear is sent again before the seed
+  const b = await seatRig();
+  let m = 0; const baseB = b.r.paseo.onSend;
+  b.r.paseo.onSend = async (id, text) => { if (text === "/clear" && m++ === 0) b.r.paseo.sendThrows = true; await baseB(id, text); };
+  await b.r.turn(ID); await announce(b); await sweep(b);
+  b.r.paseo.sendThrows = false; const beforeB = texts(b).length;
+  await sweep(b);
+  assert.deepEqual(texts(b).slice(beforeB).map((x) => x.slice(0, 12)), ["/clear", SEED.slice(0, 12)]);
+  assert.match(String(b.r.paseo.sent.at(-2)!.opts?.messageId), /^pcic-g12clear-.*-r\d+$/);
+  b.r.cleanup();
+  // (c) the seed turn ran but pcic died before it saved: a restarted pcic finds the seed in the timeline and sends nothing
+  const c = await seatRig();
+  await c.r.turn(ID); await announce(c); await sweep(c);
+  const st = stateOf(c); const saved = readFileSync(join(c.r.t.home, "lineages", "G3.SEAT_r1.seed"), "utf8");
+  st.seedPending = { nid: `${SEAT_LINEAGE}#1`, sha: sha(saved), at: c.r.clock.now(), tries: 0 };
+  writeFileSync(join(c.r.t.home, "lineages", "G3.SEAT_r1.json"), JSON.stringify(st));
+  const sent0 = texts(c).length;
+  const p2 = createPcic({ env: c.r.t.env, now: c.r.clock.now, timer: c.r.clock.timer, log: () => {}, effects: async () => "none" });
+  await p2.start(c.r.paseo); await p2.sweep(); await settle(); await p2.idle(); await settle();
+  assert.equal(texts(c).length, sent0, "nothing sent again"); assert.equal(stateOf(c).seedPending, null);
+  assert.ok(historyOf(c.r.t).some((h) => h.event === "g12_seed_already_delivered"));
+  p2.cleanup(); c.r.cleanup();
+});
+test("g12-R70 T109 r2 D5: a failed idle send releases its own-turn mark: the owner's next turn is foreign even before its prompt is in the timeline", async () => {
+  const s = await seatRig();
+  await s.r.turn(ID);
+  s.r.paseo.sendThrows = true;
+  s.r.clock.set(T0 + 55 * MIN + 1000); await s.r.sweep(); await s.r.run();
+  s.r.paseo.sendThrows = false;
+  assert.equal(s.r.pcic.state(ID)!.g12Own, 0);
+  const seq = s.r.pcic.state(ID)!.foreignSeq;
+  await s.r.call("agent.turn.before", { agent: { id: ID, provider: "claude", cwd: "/tmp/parsekit" }, turnId: "t-not-echoed-yet" });
+  assert.equal(s.r.pcic.state(ID)!.foreignSeq, seq + 1); assert.notEqual(s.r.pcic.state(ID)!.turnStart, null);
+  assert.ok(ev(s).includes("g12_dropped:idle_turn_failed"));
+  s.r.cleanup();
+});
+test("g12-R69 T110 r2 D6 and N2: a locked lineage drops the seat's request; a handoff symlink that leads out of the awt home does not count", async () => {
+  const s = await seatRig();
+  await s.r.turn(ID); await announce(s);
+  mkdirSync(join(s.r.t.home, "lineages"), { recursive: true }); writeFileSync(join(s.r.t.home, "lineages", "G3.SEAT_r1.lock"), "x");
+  await sweep(s);
+  assert.ok(ev(s).includes("g12_refused:locked")); assert.ok(ev(s).includes("g12_dropped:locked")); assert.equal(stateOf(s).fired, null); assert.equal(texts(s).includes("/clear"), false);
+  s.r.cleanup();
+  const l = await seatRig();
+  await l.r.turn(ID);
+  const outside = join(l.r.t.dir, "outside.md"); writeFileSync(outside, "not under awt\n");
+  const link = join(l.awt, "refs", "link.md"); mkdirSync(dirname(link), { recursive: true }); symlinkSync(outside, link);
+  setRef(l, link, l.r.clock.now()); writeSelfRequest(l.r.t.home, ID, l.r.clock.now()); await l.r.turn(ID); await sweep(l);
+  assert.ok(ev(l).includes("g12_dropped:handoff_outside_awt")); assert.equal(texts(l).includes("/clear"), false);
+  l.r.cleanup();
 });
 
 // ---- g12-R74, g12-R75 ------------------------------------------------------------------------------------------

@@ -5,11 +5,11 @@
 // Respawn is `/clear` plus a reseed on the same Paseo agent (option A), so its id, labels, watches and worktree carry over.
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
-import { appendFileSync, closeSync, mkdirSync, openSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { appendFileSync, closeSync, mkdirSync, openSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { SEEDING_DIR, SENTINEL_DATA, atomicWrite, priceFor, readJson, safeName } from "../server/common.mjs";
 import { tailLines, usageSince } from "../server/transcript.mjs";
-import { MSG_PREFIX } from "../shared/cold-card.js";
+import { MSG_PREFIX, pcicMessageId } from "../shared/cold-card.js";
 import { realTimer, type Handle, type Outcome, type PaseoLike, type Snap, type Timer } from "./send.js";
 import type { Store } from "./store.js";
 import { G12_NOTICE, G12_SEAT_NOTICE, SEAT_DROP_LINE, SEAT_IDLE_TEXT, SEAT_NO_HANDOFF_LINE, type Config } from "./types.js";
@@ -136,6 +136,8 @@ export interface G12Deps {
   timer?: Timer;
   /** g12-R70: the scheduler marks the next turn of this agent as pcic's own (its anchor does not move, the cost after-turn step is skipped). */
   markOwn?: (agentId: string) => void;
+  /** r2 D5: undo one markOwn whose turn never started (the idle send failed or timed out). */
+  unmarkOwn?: (agentId: string) => void;
   /** g12-R70: the seat's idle turn ran and G12 refused: the cost idle job for this anchor sends no second checkpoint turn. */
   idleRefused?: (agentId: string, anchor: number) => void;
   /** G12 cleared (or compacted) the agent: the cost size log names the drop `g12`, not `manual`. */
@@ -540,17 +542,19 @@ export function makeG12(d: G12Deps) {
         if (clearP) {
           const out = await clearP;
           if (out.kind !== "completed") {
-            row({ event_id: `${nid}:clear_failed`, kind: "clear_failed", lineage_id: st.lineage, instance_id: nid, prev_instance_id: instanceId(st.lineage, st.n - 1), agent_id: a.id, why: out.kind === "failed" ? out.code : out.kind, at: new Date(d.now()).toISOString() });
-            try { await (d.paseo() as PaseoLike).agents.ref(a.id).queue?.withdraw(mid); } catch {} // never seed a context that was not cleared
-            st.seedPending = null;
-            failed(st, "clear_failed");
-            void seedP.catch(() => {});
-            return;
+            // r2 D2: a /clear that timed out or reported failure may still have run, and nothing here can prove it did not. The seed is
+            // never withdrawn and seedPending is kept until the seed turn ran: a seed on an uncleared context costs tokens, a cleared seat
+            // with no seed loses its state.
+            row({ event_id: `${nid}:clear_unconfirmed`, kind: "clear_unconfirmed", lineage_id: st.lineage, instance_id: nid, prev_instance_id: instanceId(st.lineage, st.n - 1), agent_id: a.id, why: out.kind === "failed" ? out.code : out.kind, at: new Date(d.now()).toISOString() });
+            hist(a.id, "g12_clear_unconfirmed", out.kind);
           }
           signal(a.id, d.now() + 2 * c.seeding_touch_ms); // rewritten after /clear: the hold now runs from here
         }
         const out = await holdWhile(a.id, seedP);
-        if (out.kind === "send_failed") {
+        if (out.kind === "timeout") { // r2 N1: the seed turn may still be running; resend() looks for it in the timeline before sending again
+          row({ event_id: `${nid}:seed_turn_timeout:${d.now()}`, kind: "seed_turn_timeout", lineage_id: st.lineage, instance_id: nid, agent_id: a.id, at: new Date(d.now()).toISOString() });
+          hist(a.id, "g12_seed_turn_timeout", nid);
+        } else if (out.kind === "send_failed") {
           row({ event_id: `${nid}:seed_send_failed:${st.seedPending?.tries ?? 0}`, kind: "seed_send_failed", lineage_id: st.lineage, instance_id: nid, agent_id: a.id, at: new Date(d.now()).toISOString() });
           if (st.seedPending) st.seedPending.tries++;
           failed(st, "seed_send_failed"); // seedPending stays: the next tick re-sends it, byte for byte, under the same message id
@@ -583,7 +587,7 @@ export function makeG12(d: G12Deps) {
         if (seat && !kill && f.by === "self") dropRequest(st, gd.why); // a seat's request is never carried to a later sweep
         return;
       }
-      if (!lock(st)) { refuse(st, "locked"); return; }
+      if (!lock(st)) { refuse(st, "locked"); if (seat && f.by === "self") dropRequest(st, "locked"); return; } // r2 D6: a seat's request is never carried
       locked = true;
       const c = g();
       const rec = d.store.session(a.id);
@@ -622,6 +626,16 @@ export function makeG12(d: G12Deps) {
       else {
         const tail = [resume ? `awt resume:\n${resume}` : "", gd.cancelled.length ? `Permissions cancelled at the clear (never answered): ${gd.cancelled.map((x) => x.tool).join(", ")}` : ""].filter(Boolean).join("\n\n");
         message = tail ? `${seed.trimEnd()}\n\n${tail}\n` : seed;
+      }
+      // r2 D1: the last check, after the last await (ens seed, awt resume): the agent is still idle, no pcic job started and no message
+      // came after the safe point. From here to the /clear send nothing awaits, so /clear never lands in a turn that started meanwhile.
+      const s3 = seat ? await h.refresh().then(() => h.current(), () => null) : null;
+      const after = seat && messageAfter(a, st, f);
+      if (seat && (after || !s3 || (s3.status !== "idle" && s3.status !== "closed") || !!s3.activeTurn || (s3.pendingPermissions?.length ?? 0) > 0 || a.turnStart !== null || a.job || a.state === "checkpoint" || a.state === "compact" || a.state === "queued")) {
+        const why = after || a.turnStart !== null ? "message_after_safe_point" : a.job || ["checkpoint", "compact", "queued"].includes(a.state) ? "pcic_job" : "not_idle_at_clear";
+        refuse(st, why);
+        if (seat && f.by === "self") dropRequest(st, why, why === "message_after_safe_point" ? SEAT_DROP_LINE : undefined);
+        return;
       }
       // g12-R64: end and start rows before the clear
       endRow(st, f.reason, f.by, extra);
@@ -674,9 +688,11 @@ export function makeG12(d: G12Deps) {
     const awtDir = d.store.session(a.id)?.awtDir ?? null;
     const target = await handoffSince(awtDir, f.winFrom ?? f.at);
     const home = g().awt_home || awtDir || "";
-    const path = target && home ? (isAbsolute(target) ? resolve(target) : resolve(awtDir ?? home, target)) : null;
+    const real = (x: string) => { try { return realpathSync(x); } catch { return null; } }; // r2 N2: a symlink out of the awt home does not count
+    const lex = target && home ? (isAbsolute(target) ? resolve(target) : resolve(awtDir ?? home, target)) : null;
+    const path = lex ? real(lex) : null, root = home ? real(home) : null;
     if (!target) { dropRequest(st, "no_handoff", SEAT_NO_HANDOFF_LINE); return; }
-    if (!path || !(path + "/").startsWith(resolve(home) + "/") || path === resolve(home)) { dropRequest(st, "handoff_outside_awt", SEAT_NO_HANDOFF_LINE); return; }
+    if (!path || !root || !(path + "/").startsWith(root + "/") || path === root) { dropRequest(st, "handoff_outside_awt", SEAT_NO_HANDOFF_LINE); return; }
     f.by = "self";
     await clear(a, st, f, path, false);
   }
@@ -728,11 +744,32 @@ export function makeG12(d: G12Deps) {
       alarm(st, `seed_lost:${sp.nid}`, `pcic g12: the saved seed of ${sp.nid} is missing or changed; the agent was cleared and has no seed`);
       failed(st, "seed_lost"); save(st); return;
     }
+    // r2 D4: idempotent without relying on Paseo's message-id dedup (and the CLI path has no message id): a seed already in the
+    // agent's timeline (by its message id or its exact text) was delivered; the mark is settled and nothing is sent again.
+    const mid = `${MSG_PREFIX}g12seed-${safeName(sp.nid)}`;
+    if (await seedSeen(h, mid, text)) { st.seedPending = null; st.streak = 0; hist(a.id, "g12_seed_already_delivered", sp.nid); save(st); return; }
     if (!lock(st)) return;
     busy.add(a.id);
-    hist(a.id, "g12_seed_resend", sp.nid);
-    signal(a.id, d.now() + 2 * g().seeding_touch_ms);
-    track(deliver(a, st, text, sp.nid, null, null));
+    // r2 D3: seed only a context that was cleared. With no proof of a session change since the clear started (a crash before /clear
+    // reached Paseo, or a /clear whose new session has no record yet), /clear is sent again first: clearing an already empty session is harmless.
+    const rec = d.store.session(a.id);
+    const cleared = !!rec?.sessionId && !!st.prevSession && rec.sessionId !== st.prevSession;
+    hist(a.id, "g12_seed_resend", cleared ? "seed" : "clear_and_seed");
+    let clearP: Promise<Outcome> | null = null;
+    if (!cleared) {
+      signal(a.id, d.now() + g().clear_timeout_s * 1000 + g().seeding_ms);
+      d.cleared?.(a.id);
+      clearP = d.sender.turn(a.id, "/clear", g().clear_timeout_s, `${MSG_PREFIX}g12clear-${safeName(sp.nid)}-r${sp.tries + 1}`);
+    } else signal(a.id, d.now() + 2 * g().seeding_touch_ms);
+    track(deliver(a, st, text, sp.nid, clearP, null));
+  }
+  /** r2 D4: the seed is in the agent's timeline already (its message id, or a user message with exactly its text). */
+  async function seedSeen(h: Handle, mid: string, text: string): Promise<boolean> {
+    let page: unknown = null;
+    try { page = await h.timeline.refetch({ direction: "tail", limit: 100 }); } catch { return false; }
+    const entries = (page as { entries?: unknown })?.entries;
+    if (!Array.isArray(entries)) return false;
+    return entries.some((e: any) => e?.item?.type === "user_message" && (pcicMessageId(e.item) === mid || e.item.messageId === mid || e.item.text === text));
   }
 
   /** g12-R64: an instance that ended without a clean end gets its end event when first seen; it counts toward parking (g12-R65). */
@@ -795,6 +832,7 @@ export function makeG12(d: G12Deps) {
       track((async () => {
         try {
           const out = await d.sender.turn(a.id, SEAT_IDLE_TEXT, d.cfg().checkpointTimeoutSeconds ?? 300, mid);
+          if (out.kind !== "completed") d.unmarkOwn?.(a.id); // r2 D5: a mark the idle turn never consumed must not swallow the owner's next turn
           await serial(a.id, async () => {
             const s2 = load(lineage);
             if (!s2?.fired || s2.fired.reason !== "idle") return;
@@ -802,7 +840,8 @@ export function makeG12(d: G12Deps) {
             // g12-R70: an own turn skips the after-turn step, so the request is read here, at the end of the own turn
             const reqAt = takeRequest(a);
             if (reqAt !== null) s2.selfAt = reqAt;
-            if (out.kind !== "completed" || reqAt === null || reqAt < s2.fired.at) { dropRequest(s2, out.kind !== "completed" ? "idle_turn_failed" : "idle_no_request"); save(s2); d.idleRefused?.(a.id, anchor); return; }
+            if (out.kind !== "completed") { dropRequest(s2, "idle_turn_failed"); save(s2); return; } // r2 N4: no records proven, so the cost job keeps its own checkpoint
+            if (reqAt === null || reqAt < s2.fired.at) { dropRequest(s2, "idle_no_request"); save(s2); d.idleRefused?.(a.id, anchor); return; }
             const n0 = s2.n;
             await seatAct(a, s2, s2.fired);
             if (s2.n === n0) { // refused: the request is dropped, the cost idle job runs, and it sends no second checkpoint turn
