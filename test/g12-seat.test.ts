@@ -647,6 +647,25 @@ test("g12-R73 T120 r5 Q3 nit i: a pending seed whose agent is in error raises on
   assert.equal(readFileSync(s.alarms, "utf8").split("\n").filter((l) => l.includes("seed_agent_gone")).length, 1);
   s.r.cleanup();
 });
+test("g12-R73 T121 r6 R3: an unreadable timeline in resend on two ticks in a row raises one alarm and sends nothing; the agent-gone alarm is raised once over two ticks", async () => {
+  const s = await seedRefused();
+  s.r.paseo.dedup = true; s.r.paseo.refetchFaults.push("throw", "throw");
+  const n = texts(s).length;
+  await sweep(s); const a1 = readFileSync(s.alarms, "utf8").split("\n").filter((l) => l.includes("seed_unreadable")).length;
+  await sweep(s); const a2 = readFileSync(s.alarms, "utf8").split("\n").filter((l) => l.includes("seed_unreadable")).length;
+  assert.equal(a1, 1, "first tick raises it once"); assert.equal(a2, 1, "the next tick raises nothing");
+  assert.equal(texts(s).length, n, "nothing sent"); assert.ok(stateOf(s).seedPending);
+  assert.ok((stateOf(s).alerted as string[]).some((k) => k.startsWith("seed_unreadable:")), "the key is saved");
+  s.r.cleanup();
+  const g = await seedRefused();
+  g.r.paseo.agents_.get(ID)!.snap.status = "error";
+  await sweep(g);
+  assert.equal(readFileSync(g.alarms, "utf8").split("\n").filter((l) => l.includes("seed_agent_gone")).length, 1, "first tick raises it once");
+  assert.ok((stateOf(g).alerted as string[]).some((k) => k.startsWith("seed_agent_gone:")), "the key is saved");
+  await sweep(g);
+  assert.equal(readFileSync(g.alarms, "utf8").split("\n").filter((l) => l.includes("seed_agent_gone")).length, 1, "the next tick raises nothing");
+  g.r.cleanup();
+});
 test("g12-R73 T115 r4 Q4a: the seed_stale_context alarm says no seed was delivered and no session change was recorded", async () => {
   const s = await seedRefused();
   await s.r.turn(ID, { text: "ZQX-PROMPT the owner talks to the old context" });
