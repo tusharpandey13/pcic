@@ -3,6 +3,7 @@ import { readTail } from "../server/transcript.mjs";
 import { msgId } from "../shared/cold-card.js";
 import { rows, type Handle, type Mode, type Outcome } from "./send.js";
 import type { Store } from "./store.js";
+import { statSync } from "node:fs";
 import { CHECKPOINT_TEXT, RECORDS_LATCH_MS, nudgeText, stateRecordsText, type Config } from "./types.js";
 import type { Agent, Job } from "./scheduler.js";
 
@@ -22,9 +23,33 @@ export interface JobCtx {
   persist?: (a: Agent) => void;
 }
 
-/** G12.P7L: a records turn already completed for this agent since its last compaction (and not longer ago than RECORDS_LATCH_MS). */
-const latched = (c: JobCtx): boolean => c.a.recordsLatchAt !== null && c.now() - c.a.recordsLatchAt < RECORDS_LATCH_MS && c.now() >= c.a.recordsLatchAt;
-const setLatch = (c: JobCtx) => { c.a.recordsLatchAt = c.now(); try { c.persist?.(c.a); } catch {} };
+/**
+ * G12.P7L r2: a settled records turn already completed for this agent since its last compaction, not longer ago than RECORDS_LATCH_MS,
+ * and no compact boundary newer than the latch is in the transcript (a compaction pcic did not see: a reload, Claude's own auto-compact).
+ */
+async function latched(c: JobCtx): Promise<boolean> {
+  const { a } = c, at = a.recordsLatchAt;
+  if (at === null) return false;
+  if (!(c.now() - at < RECORDS_LATCH_MS && c.now() >= at)) return false;
+  try {
+    const rec = c.store.session(a.id);
+    if (rec?.transcriptPath) { const t = await readTail(rec.transcriptPath); if (t.boundary && t.boundary.at > at) { a.recordsLatchAt = null; a.recordsLatchRec = null; try { c.persist?.(a); } catch {} return false; } }
+  } catch {}
+  return true;
+}
+/** Set only for a settled records turn; keeps its result so a latched skip logs the same records value. */
+const setLatch = (c: JobCtx, records: Records) => { c.a.recordsLatchAt = c.now(); c.a.recordsLatchRec = records; try { c.persist?.(c.a); } catch {} };
+/** The records value a latched skip logs: never mistaken for "no state file". */
+const latchedRecords = (c: JobCtx): Agent["records"] => { const r = c.a.recordsLatchRec; return r === "stale" ? "latched-stale" : r ? "latched-ok" : null; };
+const mtimeOf = (p: string): number => { try { return statSync(p).mtimeMs; } catch { return -1; } };
+type Records = "ok" | "ok-unchanged" | "stale" | null;
+
+/** cost-R64: the agent's last work before the records turn: the newest assistant entry in its transcript, else the session record. Null when unknown. */
+async function lastWorkAt(c: JobCtx): Promise<number | null> {
+  const rec = c.store.session(c.a.id);
+  try { if (rec?.transcriptPath) { const t = await readTail(rec.transcriptPath); if (t.last?.at != null) return t.last.at; } } catch {}
+  return typeof rec?.lastAssistantAt === "number" ? rec.lastAssistantAt : null;
+}
 
 const failCode = (o: Outcome, job: Job): string => (o.kind === "failed" ? job.ownOutcome?.code ?? o.code : o.kind === "timeout" ? "timeout" : "send_failed");
 const instructionFor = (keepList: string, sf: string | null) => (sf ? `${keepList} State file: ${sf}` : keepList);
@@ -41,13 +66,14 @@ async function saidDone(c: JobCtx): Promise<boolean> {
 }
 
 /**
- * cost-R64 (r3, G12.P7L): the records turn. With a state file the agent must write its open items there. The retry is skipped when the
- * reply says DONE (an agent with nothing new to write says DONE over an unchanged file; the old mtime guard retried that every time).
- * Otherwise one retry, then the job goes on as `stale`.
+ * cost-R64 (r4, G12.P7L r2): the records turn. With a state file the agent must write its open items there. The retry is skipped when the
+ * reply says DONE (an agent with nothing new to write says DONE over an unchanged file); the mtime only decides the log value
+ * (`ok-unchanged`). Otherwise one retry, then the job goes on as `stale`. The latch (cost-R66) is set only when the result is settled.
  * Returns `fail` (the job's result and event) or the records state.
  */
-async function recordsStep(c: JobCtx, job: Job, text: string, sf: string | null, t0: number): Promise<{ fail: [string, Ev] } | { records: "ok" | "stale" | null }> {
+async function recordsStep(c: JobCtx, job: Job, text: string, sf: string | null, t0: number): Promise<{ fail: [string, Ev] } | { records: Records }> {
   const { a, sender, now, store } = c, cfg = c.cfg();
+  const work = sf ? await lastWorkAt(c) : null;
   for (let i = 0; i < (sf ? 2 : 1); i++) {
     const why = await c.check(a);
     if (why) return { fail: [`aborted_${why}`, { event: "aborted", reason: why }] };
@@ -57,9 +83,12 @@ async function recordsStep(c: JobCtx, job: Job, text: string, sf: string | null,
     if (job.foreign) return { fail: ["aborted_user", { event: "aborted", reason: "user" }] };
     if (out.kind !== "completed" || job.ownOutcome) { const code = job.ownOutcome?.code ?? failCode(out, job); return { fail: [`checkpoint_failed:${code}`, { event: "checkpoint_failed", reason: code }] }; }
     store.hist({ agent: a.id, event: "checkpoint_ok", ms: now() - t0 });
-    setLatch(c); // G12.P7L: one records turn per compaction, even if this job aborts later
-    if (!sf) return { records: null };
-    if (await saidDone(c)) return { records: "ok" }; // G12.P7L: an honest DONE with nothing new to write is final
+    if (!sf) { setLatch(c, null); return { records: null }; }
+    if (await saidDone(c)) { // an honest DONE with nothing new to write is final; an old file is only logged (cost-R64 r4)
+      const r: Records = work !== null && mtimeOf(sf) < work ? "ok-unchanged" : "ok";
+      setLatch(c, r); return { records: r };
+    }
+    if (i === 1) { setLatch(c, "stale"); return { records: "stale" }; } // settled on the last attempt only: a non-DONE reply before an abort leaves no latch
   }
   return { records: "stale" };
 }
@@ -84,8 +113,8 @@ export async function runJob(c: JobCtx): Promise<void> {
   try {
     if (c.recordsDone) { // g12-R70: the seat's G12 idle turn already was this compaction's one checkpoint turn
       store.hist({ agent: a.id, event: "checkpoint_skipped", reason: "g12_idle_turn" });
-    } else if (latched(c)) { // G12.P7L: a records turn already completed for this compaction (an earlier job aborted after it)
-      store.hist({ agent: a.id, event: "checkpoint_skipped", reason: "records_latched" });
+    } else if (await latched(c)) { // G12.P7L: a records turn already completed for this compaction (an earlier job aborted after it)
+      store.hist({ agent: a.id, event: "checkpoint_skipped", reason: "records_latched" }); a.records = latchedRecords(c);
     } else if (sf) { // cost-R64: a known state file replaces the awt checkpoint with the checked records turn
       const r = await recordsStep(c, job, stateRecordsText(sf), sf, t0);
       if ("fail" in r) return done(r.fail[0], r.fail[1]);
@@ -99,7 +128,7 @@ export async function runJob(c: JobCtx): Promise<void> {
       if (job.foreign) return abort("user");
       if (out.kind !== "completed" || job.ownOutcome) { const code = job.ownOutcome?.code ?? failCode(out, job); return done(`checkpoint_failed:${code}`, { event: "checkpoint_failed", reason: code }); }
       store.hist({ agent: a.id, event: "checkpoint_ok", ms: now() - t0 });
-      setLatch(c);
+      setLatch(c, null);
     }
     a.state = "compact";
     const why = await c.check(a);
@@ -140,7 +169,7 @@ export async function runForced(c: JobCtx & { keepList: string; recordsText: str
   try { store.writeJob(a.id, { jobId: job.id, anchor, phase: a.state, startedAt: t0 }); } catch {}
   const sf = c.stateFile ?? null; a.sf = !!sf; a.records = null; a.nudged = null;
   try {
-    if (latched(c)) store.hist({ agent: a.id, event: "checkpoint_skipped", reason: "records_latched" }); // G12.P7L
+    if (await latched(c)) { store.hist({ agent: a.id, event: "checkpoint_skipped", reason: "records_latched" }); a.records = latchedRecords(c); } // G12.P7L
     else {
       const r = await recordsStep(c, job, sf ? stateRecordsText(sf) : c.recordsText, sf, t0);
       if ("fail" in r) return done(r.fail[0], r.fail[1]);

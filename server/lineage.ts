@@ -143,6 +143,8 @@ export interface G12Deps {
   unmarkOwn?: (agentId: string) => void;
   /** g12-R70: the seat's idle turn ran and G12 refused: the cost idle job for this anchor sends no second checkpoint turn. */
   idleRefused?: (agentId: string, anchor: number) => void;
+  /** G12.P7L r2: a settled records turn already covers this compaction (the cost latch): the seat's idle turn is not sent again. */
+  recordsLatched?: (agentId: string) => boolean;
   /** G12 cleared (or compacted) the agent: the cost size log names the drop `g12`, not `manual`. */
   cleared?: (agentId: string) => void;
 }
@@ -868,6 +870,7 @@ export function makeG12(d: G12Deps) {
   async function idle(a: AgentView): Promise<"off" | "taken" | "refused"> {
     if (!on() || !isSeat(a.labels) || !d.paseo()) return "off";
     if (busy.has(a.id) || idling.has(a.id)) return "taken";
+    if (d.recordsLatched?.(a.id)) return "refused"; // G12.P7L r2: the one records turn for this compaction was already sent
     const lineage = lineageOf(a);
     let verdict: "taken" | "refused" = "refused";
     await serial(a.id, async () => {

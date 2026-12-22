@@ -6,7 +6,7 @@ import { loadConfig, num, pcicHome } from "../server/common.mjs";
 import { MSG_PREFIX } from "../shared/cold-card.js";
 import { makeSender, realTimer, turnFirstUser, type Handle, type PaseoLike, type Snap, type Timer } from "./send.js";
 import { makeStore, type SessionRecord } from "./store.js";
-import { PAUSE_CODES, RECORDS_TEXT, SEAT_SOFT_LINE, type Config } from "./types.js";
+import { PAUSE_CODES, RECORDS_GRACE_MS, RECORDS_LATCH_MS, RECORDS_TEXT, SEAT_SOFT_LINE, type Config } from "./types.js";
 import { runForced, runJob } from "./job.js";
 import { makeCards, type CardChoice } from "./card.js";
 import { cardsDir } from "./card.mjs";
@@ -21,7 +21,7 @@ export interface Agent {
   tokens: number | null; bg: number; trigger: Trigger; lastTokens: number | null; force: { level: "soft" | "hard"; since: number } | null;
   turnsSince: number; lastForceAt: number; afterWatch: boolean; coolNoted: boolean;
   /** cost-R64, cost-R65: of the running or last compaction: a state file was known, the records check result, the nudge text sent. */
-  sf: boolean; records: "ok" | "stale" | null; nudged: string | null;
+  sf: boolean; records: "ok" | "ok-unchanged" | "stale" | "latched-ok" | "latched-stale" | null; nudged: string | null;
   /** g12-R68: the start of the foreign turn that just ended, kept for G12 after `turnStart` is nulled. */
   g12TurnStart: number | null;
   /** g12-R70: G12 idle turns sent and not yet seen starting; the anchor whose one checkpoint turn G12 already sent; the seat soft line was sent. */
@@ -30,6 +30,8 @@ export interface Agent {
   foreignSeq: number; g12Cleared: boolean;
   /** G12.P7L: when a records turn last completed for this agent; no further records turn until a compaction is seen or RECORDS_LATCH_MS passes. Persisted. */
   recordsLatchAt: number | null;
+  /** G12.P7L r2: the settled result of that records turn, logged when a later job skips as latched. Persisted with it. */
+  recordsLatchRec: "ok" | "ok-unchanged" | "stale" | null;
 }
 export type Trigger = "soft" | "hard" | "idle" | "manual";
 type Kind = "idle" | "soft" | "hard" | "planned";
@@ -66,7 +68,8 @@ export function createPcic(deps: Deps) {
   const g12 = makeG12({ home, env, now, cfg: () => cfg, store, log, paseo: () => paseo, sender, effects: deps.effects, timer, // g12-R58..R75, off unless g12.enabled
     markOwn: (id) => { const a = agents.get(id); if (a) a.g12Own++; },
     unmarkOwn: (id) => { const a = agents.get(id); if (a && a.g12Own > 0) a.g12Own--; },
-    idleRefused: (id, anchor) => { const a = agents.get(id); if (a && a.anchor === anchor) a.recordsDoneAnchor = anchor; },
+    idleRefused: (id, anchor) => { const a = agents.get(id); if (a && a.anchor === anchor) { a.recordsDoneAnchor = anchor; a.recordsLatchAt = now(); a.recordsLatchRec = "ok"; persist(a); } }, // G12.P7L r2: the idle turn was this compaction's records turn
+    recordsLatched: (id) => { const a = agents.get(id); return !!a && a.recordsLatchAt !== null && now() >= a.recordsLatchAt && now() - a.recordsLatchAt < RECORDS_LATCH_MS; },
     cleared: (id) => { const a = agents.get(id); if (a) a.g12Cleared = true; } });
   const watchers = new Set<FSWatcher>();
 
@@ -98,9 +101,9 @@ export function createPcic(deps: Deps) {
   const mk = (id: string, cwd: string, labels: Record<string, string>, parent: string | null): Agent => {
     let a = agents.get(id);
     if (!a) {
-      agents.set(id, (a = { id, cwd, parent, labels: labels ?? {}, state: "active", anchor: 0, due: 0, deadline: 0, ttlObs: null, turnStart: null, ownActive: false, job: null, tokens: null, bg: 0, trigger: "idle", lastTokens: null, force: null, turnsSince: 0, lastForceAt: 0, afterWatch: false, coolNoted: false, sf: false, records: null, nudged: null, g12TurnStart: null, g12Own: 0, recordsDoneAnchor: null, seatSoftNoted: false, foreignSeq: 0, g12Cleared: false, recordsLatchAt: null }));
+      agents.set(id, (a = { id, cwd, parent, labels: labels ?? {}, state: "active", anchor: 0, due: 0, deadline: 0, ttlObs: null, turnStart: null, ownActive: false, job: null, tokens: null, bg: 0, trigger: "idle", lastTokens: null, force: null, turnsSince: 0, lastForceAt: 0, afterWatch: false, coolNoted: false, sf: false, records: null, nudged: null, g12TurnStart: null, g12Own: 0, recordsDoneAnchor: null, seatSoftNoted: false, foreignSeq: 0, g12Cleared: false, recordsLatchAt: null, recordsLatchRec: null }));
       const ps = store.agentState(id); // G12.P7L: survives a reload
-      if (ps) { a.afterWatch = ps.afterWatch === true; a.nudged = typeof ps.nudged === "string" ? ps.nudged : null; a.recordsLatchAt = typeof ps.recordsLatchAt === "number" ? ps.recordsLatchAt : null; }
+      if (ps) { a.afterWatch = ps.afterWatch === true; a.nudged = typeof ps.nudged === "string" ? ps.nudged : null; a.recordsLatchAt = typeof ps.recordsLatchAt === "number" ? ps.recordsLatchAt : null; a.recordsLatchRec = ps.recordsLatchRec === "ok" || ps.recordsLatchRec === "ok-unchanged" || ps.recordsLatchRec === "stale" ? ps.recordsLatchRec : null; }
     }
     a.cwd = cwd || a.cwd; a.parent = parent ?? a.parent; if (labels) a.labels = labels;
     return a;
@@ -119,11 +122,11 @@ export function createPcic(deps: Deps) {
   const writeCompactionLog = (rec: Record<string, unknown>) => {
     try { appendFileSync(env.PCIC_COMPACTIONS_LOG || cfg.compactionsLog,JSON.stringify({ ts: new Date(now()).toISOString(), ...rec }) + "\n"); } catch (e) { log(`pcic: compactions log write failed (${(e as NodeJS.ErrnoException)?.code ?? "error"})`); }
   };
-  const persist = (a: Agent) => store.saveAgentState(a.id, { afterWatch: a.afterWatch, nudged: a.nudged, recordsLatchAt: a.recordsLatchAt });
+  const persist = (a: Agent) => store.saveAgentState(a.id, { afterWatch: a.afterWatch, nudged: a.nudged, recordsLatchAt: a.recordsLatchAt, recordsLatchRec: a.recordsLatchRec });
   const onCompacted = (a: Agent) => {
     writeCompactionLog({ agent: a.id, before_tokens: a.tokens, after_tokens: null, trigger: a.trigger, background: a.bg, state: a.sf ? "file" : "none", ...(a.records ? { records: a.records } : {}) });
     log(`pcic: compaction trigger=${a.trigger} before=${a.tokens ?? "?"} background=${a.bg} at=${now()}`);
-    a.afterWatch = true; a.turnsSince = 0; a.coolNoted = false; a.recordsLatchAt = null; // G12.P7L: the next compaction asks again
+    a.afterWatch = true; a.turnsSince = 0; a.coolNoted = false; a.recordsLatchAt = null; a.recordsLatchRec = null; // G12.P7L: the next compaction asks again
     if (a.trigger !== "idle") a.lastForceAt = now();
     persist(a);
   };
@@ -170,6 +173,7 @@ export function createPcic(deps: Deps) {
     try {
       store.ensure();
       store.pruneClaims();
+      store.pruneAgents();
       for (const id of store.listJobs()) { store.hist({ agent: id, event: "interrupted" }); store.removeJob(id); } // R38
       const list = await (paseo as PaseoLike).agents.list();
       for (const e of list.entries as any[]) {
@@ -241,6 +245,7 @@ export function createPcic(deps: Deps) {
           return;
         }
         if (store.pause() !== null) { store.clearPause(); } // a foreign turn completed: requests work again
+        if (a.recordsLatchAt !== null && now() - a.recordsLatchAt > RECORDS_GRACE_MS) { a.recordsLatchAt = null; a.recordsLatchRec = null; persist(a); } // G12.P7L r2: an outside turn that did work after the records turn: they no longer cover it
         reloadConfig();
         let snap: Snap | null = null;
         try { const h = handle(a.id); await h.refresh(); snap = h.current(); absorb(a, snap); } catch {}
@@ -270,7 +275,7 @@ export function createPcic(deps: Deps) {
     a.turnsSince++; a.force = null;
     if (tok !== null) {
       if (a.afterWatch) { writeCompactionLog({ agent: a.id, kind: "after", after_tokens: tok, ...(a.nudged ? { nudge: a.nudged } : {}) }); a.afterWatch = false; a.nudged = null; persist(a); }
-      else if (a.lastTokens !== null && tok < a.lastTokens * 0.6) { writeCompactionLog({ agent: a.id, before_tokens: a.lastTokens, after_tokens: tok, trigger: a.g12Cleared ? "g12" : "manual", background: num(s?.backgroundWork?.count) ?? 0 }); a.g12Cleared = false; a.recordsLatchAt = null; persist(a); } // heuristic: a drop of 40% with no pcic job is the owner's /compact, unless G12 cleared it
+      else if (a.lastTokens !== null && tok < a.lastTokens * 0.6) { writeCompactionLog({ agent: a.id, before_tokens: a.lastTokens, after_tokens: tok, trigger: a.g12Cleared ? "g12" : "manual", background: num(s?.backgroundWork?.count) ?? 0 }); a.g12Cleared = false; a.recordsLatchAt = null; a.recordsLatchRec = null; persist(a); } // heuristic: a drop of 40% with no pcic job is the owner's /compact, unless G12 cleared it
       a.lastTokens = tok;
     }
     const seat = g12.seat(a);

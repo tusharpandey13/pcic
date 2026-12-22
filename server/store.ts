@@ -29,8 +29,12 @@ export function makeStore(home: string, now: () => number, log: (m: string) => v
     removeJob: (id: string) => rmSync(p("jobs", `${safe(id)}.json`), { force: true }),
     listJobs: (): string[] => { try { return readdirSync(p("jobs")).filter((f) => f.endsWith(".json")).map((f) => f.slice(0, -5)); } catch { return []; } },
     /** G12.P7L: the few per-agent facts that must survive a reload (the records latch, the after-compaction watch). */
-    agentState: (id: string): { afterWatch?: boolean; nudged?: string | null; recordsLatchAt?: number | null } | null => readJson(p("agents", `${safe(id)}.json`)),
-    saveAgentState: (id: string, s: { afterWatch: boolean; nudged: string | null; recordsLatchAt: number | null }) => { if (!closed) try { atomicWrite(p("agents", `${safe(id)}.json`), JSON.stringify(s)); } catch {} },
+    agentState: (id: string): { afterWatch?: boolean; nudged?: string | null; recordsLatchAt?: number | null; recordsLatchRec?: string | null } | null => readJson(p("agents", `${safe(id)}.json`)),
+    saveAgentState: (id: string, s: { afterWatch: boolean; nudged: string | null; recordsLatchAt: number | null; recordsLatchRec: string | null }) => { if (!closed) try { atomicWrite(p("agents", `${safe(id)}.json`), JSON.stringify(s)); } catch {} },
+    /** G12.P7L r2: agents/<id>.json and stray .tmp files older than 7 days (an agent killed without an archive event). */
+    pruneAgents: () => {
+      try { for (const f of readdirSync(p("agents"))) if (now() - statSync(p("agents", f)).mtimeMs > 7 * 86400e3) rmSync(p("agents", f), { force: true }); } catch {}
+    },
     dropAgentState: (id: string) => rmSync(p("agents", `${safe(id)}.json`), { force: true }),
     writePending: (id: string, jobId: string) => atomicWrite(p("pending", `${safe(id)}.json`), JSON.stringify({ at: now(), jobId })),
     pause: (): number | null => { const v = readJson(p("pause.json")); return v && Number.isFinite(v.until) ? v.until : null; },

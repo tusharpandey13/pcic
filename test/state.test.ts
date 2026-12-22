@@ -101,7 +101,7 @@ test("cost-R64 G12.P7L DONE over an unchanged (old) file: an honest 'nothing new
   const r = rig(); const sf = stateFile(r, "state.md", false);
   replies(r, "DONE", "DONE");
   await idleAgent(r, ID, { labels: labels(sf), ...used(210000) }); await r.run();
-  assert.equal(cps(r), 1); assert.equal(clog(r)[0].records, "ok");
+  assert.equal(cps(r), 1); assert.equal(clog(r)[0].records, "ok-unchanged"); // r2: logged apart from a written file, no retry
   r.cleanup();
 });
 test("cost-R64 no DONE (the file was written): one retry, then stale; at most two checkpoints", async () => {
