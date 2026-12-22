@@ -291,6 +291,17 @@ test("g12-R72 T97 pcic's appended part stays under 24 KiB with the Open notes cu
   s.r.cleanup();
 });
 
+test("g12-R72 T105 an ens secret-in-seed alarm on stderr (exit 0) gives exactly one seed_alarm row, verbatim, and a normal respawn", async () => {
+  const s = await seatRig();
+  const alarmLine = "ens: alarm secret-in-seed G3.SEAT/r1 handoff line 4 (value withheld)";
+  s.tools.set("seed.stderr", `ens: note something else\n${alarmLine}\n`);
+  await s.r.turn(ID); await announce(s); await sweep(s);
+  const rows = readLineageLog(s.log).filter((x) => x.event === "seed_alarm");
+  assert.equal(rows.length, 1); assert.equal(rows[0].line, alarmLine); assert.equal(rows[0].lineage, SEAT_LINEAGE); assert.equal(rows[0].instance, `${SEAT_LINEAGE}#1`);
+  assert.ok(texts(s).includes("/clear")); assert.ok(texts(s).at(-1)!.startsWith(SEED.trimEnd())); assert.equal(stateOf(s).n, 1);
+  s.r.cleanup();
+});
+
 // ---- g12-R73: delivery: seedPending, queued seed, the seeding signal ---------------------------------------------
 test("g12-R73 T98 the seed is saved and marked pending before /clear; a failed seed send leaves it pending; a restarted pcic re-sends it byte for byte under the same message id", async () => {
   const s = await seatRig();

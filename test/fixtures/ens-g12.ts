@@ -37,7 +37,7 @@ export function fakeTools(dir: string) {
     `  "lineage show") cat "${st}/show.json" 2>/dev/null || exit 1 ;;`,
     `  "lineage requests") cat "${st}/requests.json" 2>/dev/null || echo "[]" ;;`,
     `  "state --json") cat "${st}/state.json" ;;`,
-    `  *) if [ "$1" = seed ]; then if [ -f "${st}/seed.code" ]; then exit $(cat "${st}/seed.code"); fi; if [ -f "${st}/seed.fail" ]; then exit ${SEED_FAIL_CODE}; fi; cat "${st}/seed.txt"; else exit 2; fi ;;`,
+    `  *) if [ "$1" = seed ]; then if [ -f "${st}/seed.code" ]; then exit $(cat "${st}/seed.code"); fi; if [ -f "${st}/seed.fail" ]; then exit ${SEED_FAIL_CODE}; fi; if [ -f "${st}/seed.stderr" ]; then cat "${st}/seed.stderr" >&2; fi; cat "${st}/seed.txt"; else exit 2; fi ;;`,
     `esac`,
   ].join("\n"));
   const awt = write("awt", [

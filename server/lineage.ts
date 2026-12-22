@@ -141,7 +141,7 @@ export interface G12Deps {
   /** G12 cleared (or compacted) the agent: the cost size log names the drop `g12`, not `manual`. */
   cleared?: (agentId: string) => void;
 }
-interface Run { code: number; out: string }
+interface Run { code: number; out: string; err?: string }
 interface AgentView { id: string; cwd: string; labels: Record<string, string>; job: unknown; state: string; turnStart: number | null; anchor?: number; g12TurnStart?: number | null; foreignSeq?: number }
 interface SeatFacts { ens: any; notes: any[]; children: { id: string; title: string }[]; prevAgent: string | null }
 
@@ -180,7 +180,7 @@ export function makeG12(d: G12Deps) {
   const run = (bin: string, args: string[], o: { cwd?: string; ms?: number; env?: NodeJS.ProcessEnv } = {}): Promise<Run> => new Promise((ok) => {
     try {
       const c = execFile(bin, args, { cwd: o.cwd, env: o.env ?? d.env, timeout: o.ms ?? g().cmd_timeout_ms, killSignal: "SIGKILL", encoding: "utf8", maxBuffer: 4 * 1024 * 1024 },
-        (err, out) => ok({ code: err ? (typeof (err as any).code === "number" ? (err as any).code : 1) : 0, out: String(out ?? "") }));
+        (err, out, se) => ok({ code: err ? (typeof (err as any).code === "number" ? (err as any).code : 1) : 0, out: String(out ?? ""), err: String(se ?? "").slice(0, 4096) }));
       c.stdin?.end();
     } catch { ok({ code: 127, out: "" }); }
   });
@@ -604,6 +604,9 @@ export function makeG12(d: G12Deps) {
         // g12-R72: the seed is composed before anything changes; a seat passes this instance's handoff file
         const r = await ens(["seed", st.lineage, "--instance", String(next), ...(seat && handoff ? ["--handoff", handoff] : [])]);
         seed = r.code === 0 ? r.out : "";
+        // g12-R72: ens flags a secret it kept out of the seed on stderr; each flag line goes to the lineage log verbatim (it never holds the secret)
+        (r.err ?? "").split("\n").filter((l) => l.startsWith("ens: alarm secret-in-seed ")).forEach((line, i) =>
+          row({ event_id: `${instanceId(st.lineage, next)}:seed_alarm:${d.now()}:${i}`, kind: "seed_alarm", event: "seed_alarm", lineage_id: st.lineage, lineage: st.lineage, instance: instanceId(st.lineage, next), agent_id: a.id, line, at: new Date(d.now()).toISOString() }));
         if (!seed.trim() || Buffer.byteLength(seed) > c.seed_cap_bytes) { // fail safe: no seed, no clear, the context is kept
           f.retryAt = d.now() + 5 * 60e3;
           if (r.code !== 0) refuse(st, `seed_exit_${r.code}`);
