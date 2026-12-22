@@ -33,7 +33,8 @@ async function latched(c: JobCtx): Promise<boolean> {
   if (!(c.now() - at < RECORDS_LATCH_MS && c.now() >= at)) return false;
   try {
     const rec = c.store.session(a.id);
-    if (rec?.transcriptPath) { const t = await readTail(rec.transcriptPath); if (t.boundary && t.boundary.at > at) { a.recordsLatchAt = null; a.recordsLatchRec = null; try { c.persist?.(a); } catch {} return false; } }
+    if (!rec?.transcriptPath) return false; // G12.AGG r1 (P7L nit 2): no transcript to check for a compaction pcic did not see: ask again rather than trust the latch
+    const t = await readTail(rec.transcriptPath); if (t.boundary && t.boundary.at > at) { a.recordsLatchAt = null; a.recordsLatchRec = null; try { c.persist?.(a); } catch {} return false; }
   } catch {}
   return true;
 }
@@ -62,7 +63,7 @@ async function saidDone(c: JobCtx): Promise<boolean> {
   let from = -1;
   rs.forEach((r, i) => { if (r.type === "user_message" && r.text.startsWith("[pcic checkpoint]")) from = i; }); // only the reply to the latest records turn
   const replies = rs.slice(from + 1).filter((r) => r.type === "assistant_message");
-  return /^\s*DONE\b/.test(replies.at(-1)?.text ?? "");
+  return /^\s*(?:\[agent\]\s*)*DONE\b/.test(replies.at(-1)?.text ?? ""); // G12.AGG r1: an "[agent] DONE" reply is a DONE (the marker is for the reader, not part of the answer)
 }
 
 /**

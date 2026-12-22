@@ -15,8 +15,8 @@ export interface Config {
 export const stateRecordsText = (file: string) => `[pcic checkpoint] Maintenance turn from the pcic tool, not a message from the owner. Your context will be compacted next. For this turn only: write your open items to ${file} now: who you are and your top goal; your agents and tasks with expected results; your watch, expect and schedule ids; promises and open owner questions; decisions since your last record with their paths. Start no other work. Then reply DONE. This is not a new task; its limits end with that reply.`;
 /** G12.P7L r2: the longest a settled records turn counts for. A records turn speaks only for the work before it; the 22-Dec repeats all came within about 70 s of the first. */
 export const RECORDS_LATCH_MS = 5 * 60e3;
-/** G12.P7L r2: an outside (owner or agent) turn that ends later than this after the latch was set clears it: that turn did work the records do not cover. */
-export const RECORDS_GRACE_MS = 3 * 60e3;
+/** G12.AGG r1: an outside turn that STARTS more than this after the latch was set clears it (it did work the records do not cover); so does any owner-sourced turn. */
+export const RECORDS_GRACE_MS = 20e3;
 /** cost-R65: the one short message after a compaction. */
 export const nudgeText = (file: string) => `[agent] You were compacted. Re-read ${file} before anything else.`;
 /** cost-R58: the first turn of a forced compaction. The records come first, so the summary can be thin. Starts with the checkpoint marker so pcic recognises its own turn. */

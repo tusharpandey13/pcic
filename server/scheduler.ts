@@ -90,10 +90,14 @@ export function createPcic(deps: Deps) {
     if (obs) a.ttlObs = obs;
     return Math.min(cfg.ttlSeconds, a.ttlObs ?? Infinity);
   };
+  /** G12.AGG r1: g12.seat_idle_seconds / g12.seat_min_tokens, read from the live config on every use (so a config reload applies at once). Null = unset or invalid: today's behaviour. */
+  const seatKey = (k: "seat_idle_seconds" | "seat_min_tokens", min: number): number | null => { const v = (cfg.g12 as Record<string, unknown> | undefined)?.[k]; return typeof v === "number" && Number.isInteger(v) && v >= min ? v : null; };
+  /** When an agent's idle job is due: an enrolled seat (G12 on) uses g12.seat_idle_seconds when set; everything else idleSeconds. */
+  const dueOf = (a: Agent) => a.anchor + (((g12.seat(a) ? seatKey("seat_idle_seconds", 1) : null) ?? cfg.idleSeconds) * 1000);
   const schedule = (a: Agent, anchor: number) => {
     const t = now(), rec = store.session(a.id), ttl = effTtl(a, rec);
     a.anchor = Math.min(anchor, t); // R9: an anchor in the future means the clock went backwards
-    a.due = a.anchor + cfg.idleSeconds * 1000;
+    a.due = dueOf(a);
     a.deadline = a.anchor + ttl * 1000 - cfg.lateGraceSeconds * 1000;
     a.state = "idle_wait"; a.result = undefined;
     if (ttl <= 300 && cfg.ttlSeconds > 600) skip(a, "ttl_5m"); // R7: its cache would be cold by the time of the job
@@ -160,7 +164,7 @@ export function createPcic(deps: Deps) {
     const used = num(s.lastUsage?.contextWindowUsedTokens);
     const tokens = used ? used : num(store.session(a.id)?.contextTokens) || null;
     if (tokens === null) return "unknown_context";
-    if (tokens < (kind === "soft" ? cfg.softTokens : kind === "hard" ? (seat ? cfg.seatHardTokens : cfg.hardTokens) : cfg.minContextTokens)) return "small";
+    if (tokens < (kind === "soft" ? cfg.softTokens : kind === "hard" ? (seat ? cfg.seatHardTokens : cfg.hardTokens) : (seat ? seatKey("seat_min_tokens", 0) ?? cfg.minContextTokens : cfg.minContextTokens))) return "small";
     a.tokens = tokens;
     if (strict && kind === "idle" && effTtl(a, store.session(a.id)) <= 300 && cfg.ttlSeconds > 600) return "ttl_5m";
     return null;
@@ -209,6 +213,17 @@ export function createPcic(deps: Deps) {
     return first === null || (first.messageId?.startsWith(`${MSG_PREFIX}g12idle-`) ?? false);
   }
 
+  /**
+   * G12.AGG r1: does this outside turn end the latch? Yes when it started more than RECORDS_GRACE_MS after the latch was set, or when its first
+   * message is the owner's (not a queued agent message: the 22-Dec repeats came from those, within about 70 s). Unknown source: keep the latch (bounded by RECORDS_LATCH_MS).
+   */
+  async function outsideClearsLatch(a: Agent, at: number, turnId: string | null): Promise<boolean> {
+    if ((a.turnStart ?? now()) - at > RECORDS_GRACE_MS) return true;
+    let first: { text: string; messageId: string | null } | null = null;
+    try { if (turnId) first = turnFirstUser(await handle(a.id).timeline.refetch({ direction: "tail", limit: 20, wholeTurns: true }), turnId); } catch {}
+    return first !== null && !/^\s*(<paseo-message\b|\[agent\])/.test(first.text);
+  }
+
   const hooks = {
     async "agent.open.before"({ request }: any, ctx: any) {
       if (ctx?.paseo) void startIfNeeded(ctx.paseo);
@@ -232,7 +247,7 @@ export function createPcic(deps: Deps) {
         a.state = "active"; a.turnStart = now(); a.force = null; a.foreignSeq++; // a new turn: the size is judged again at its end
       } catch { log("pcic: turn.before failed"); }
     },
-    async "agent.turn.after"({ agent, outcome }: any, ctx: any) {
+    async "agent.turn.after"({ agent, outcome, turnId }: any, ctx: any) {
       try {
         if (!claudeOnly(agent?.provider)) return;
         if (ctx?.paseo) await startIfNeeded(ctx.paseo);
@@ -245,7 +260,7 @@ export function createPcic(deps: Deps) {
           return;
         }
         if (store.pause() !== null) { store.clearPause(); } // a foreign turn completed: requests work again
-        if (a.recordsLatchAt !== null && now() - a.recordsLatchAt > RECORDS_GRACE_MS) { a.recordsLatchAt = null; a.recordsLatchRec = null; persist(a); } // G12.P7L r2: an outside turn that did work after the records turn: they no longer cover it
+        if (a.recordsLatchAt !== null && (await outsideClearsLatch(a, a.recordsLatchAt, turnId ?? null))) { a.recordsLatchAt = null; a.recordsLatchRec = null; persist(a); } // G12.AGG r1: an outside turn that did work after the records turn, or an owner turn: they no longer cover it
         reloadConfig();
         let snap: Snap | null = null;
         try { const h = handle(a.id); await h.refresh(); snap = h.current(); absorb(a, snap); } catch {}
@@ -367,6 +382,7 @@ export function createPcic(deps: Deps) {
         if (a.anchor > t) schedule(a, t); // R9
         if (optedOut(a)) { a.state = "untracked"; continue; }
         if (t > a.deadline) { skip(a, "late"); continue; }
+        a.due = dueOf(a); // G12.AGG r1: a seat's idle time and a config change are applied here, not only when the turn ended
         if (t >= a.due) {
           const why = await check(a);
           if (a.state !== "idle_wait") continue;
