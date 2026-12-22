@@ -6,7 +6,7 @@ import { loadConfig, num, pcicHome } from "../server/common.mjs";
 import { MSG_PREFIX } from "../shared/cold-card.js";
 import { makeSender, realTimer, turnFirstUser, type Handle, type PaseoLike, type Snap, type Timer } from "./send.js";
 import { makeStore, type SessionRecord } from "./store.js";
-import { PAUSE_CODES, RECORDS_TEXT, type Config } from "./types.js";
+import { PAUSE_CODES, RECORDS_TEXT, SEAT_SOFT_LINE, type Config } from "./types.js";
 import { runForced, runJob } from "./job.js";
 import { makeCards, type CardChoice } from "./card.js";
 import { cardsDir } from "./card.mjs";
@@ -22,6 +22,10 @@ export interface Agent {
   turnsSince: number; lastForceAt: number; afterWatch: boolean; coolNoted: boolean;
   /** R64, R65: of the running or last compaction: a state file was known, the records check result, the nudge text sent. */
   sf: boolean; records: "ok" | "stale" | null; nudged: string | null;
+  /** g12-R68: the start of the foreign turn that just ended, kept for G12 after `turnStart` is nulled. */
+  g12TurnStart: number | null;
+  /** g12-R70: G12 idle turns sent and not yet seen starting; the anchor whose one checkpoint turn G12 already sent; the seat soft line was sent. */
+  g12Own: number; recordsDoneAnchor: number | null; seatSoftNoted: boolean;
 }
 export type Trigger = "soft" | "hard" | "idle" | "manual";
 type Kind = "idle" | "soft" | "hard" | "planned";
@@ -55,7 +59,9 @@ export function createPcic(deps: Deps) {
   const sender = makeSender({ paseo: () => paseo, cfg: () => cfg, env, timer, log, cliTimeoutMs: deps.cliTimeoutMs });
 
   const cards = makeCards({ home, env, now, cfg: () => cfg, store, log, paseo: () => paseo, sender });
-  const g12 = makeG12({ home, env, now, cfg: () => cfg, store, log, paseo: () => paseo, sender, effects: deps.effects }); // R58..R66, off unless g12.enabled
+  const g12 = makeG12({ home, env, now, cfg: () => cfg, store, log, paseo: () => paseo, sender, effects: deps.effects, timer, // g12-R58..R75, off unless g12.enabled
+    markOwn: (id) => { const a = agents.get(id); if (a) a.g12Own++; },
+    idleRefused: (id, anchor) => { const a = agents.get(id); if (a && a.anchor === anchor) a.recordsDoneAnchor = anchor; } });
   const watchers = new Set<FSWatcher>();
 
   const reloadConfig = () => {
@@ -85,7 +91,7 @@ export function createPcic(deps: Deps) {
   };
   const mk = (id: string, cwd: string, labels: Record<string, string>, parent: string | null): Agent => {
     let a = agents.get(id);
-    if (!a) agents.set(id, (a = { id, cwd, parent, labels: labels ?? {}, state: "active", anchor: 0, due: 0, deadline: 0, ttlObs: null, turnStart: null, ownActive: false, job: null, tokens: null, bg: 0, trigger: "idle", lastTokens: null, force: null, turnsSince: 0, lastForceAt: 0, afterWatch: false, coolNoted: false, sf: false, records: null, nudged: null }));
+    if (!a) agents.set(id, (a = { id, cwd, parent, labels: labels ?? {}, state: "active", anchor: 0, due: 0, deadline: 0, ttlObs: null, turnStart: null, ownActive: false, job: null, tokens: null, bg: 0, trigger: "idle", lastTokens: null, force: null, turnsSince: 0, lastForceAt: 0, afterWatch: false, coolNoted: false, sf: false, records: null, nudged: null, g12TurnStart: null, g12Own: 0, recordsDoneAnchor: null, seatSoftNoted: false }));
     a.cwd = cwd || a.cwd; a.parent = parent ?? a.parent; if (labels) a.labels = labels;
     return a;
   };
@@ -128,8 +134,9 @@ export function createPcic(deps: Deps) {
     if (!claudeOnly(s.provider ?? "claude") || s.archivedAt) return "excluded";
     if (optedOut(a)) return a.labels.pcic === "off" ? "opted_out" : "excluded";
     if (s.internal || s.background) return "excluded";
-    if (workerLabels(a.labels)) return "worker"; // R58: workers are short-lived
-    if ((a.parent || s.labels?.[PARENT_LABEL]) && !cfg.includeSubagents && !coordRole(a.labels)) return "subagent"; // R58: a coordinator has a parent too
+    const seat = g12.seat(a); // g12-R67: an enrolled seat is always handled: no path leaves it unbounded
+    if (!seat && workerLabels(a.labels)) return "worker"; // R58: workers are short-lived
+    if (!seat && (a.parent || s.labels?.[PARENT_LABEL]) && !cfg.includeSubagents && !coordRole(a.labels)) return "subagent"; // R58: a coordinator has a parent too
     if ((s.status !== "idle" && s.status !== "closed") || s.activeTurn || (s.pendingPermissions?.length ?? 0) > 0) return "not_idle";
     const bg = num(s.backgroundWork?.count) ?? 0; a.bg = bg;
     // R59: background jobs are not part of the context and their notices arrive after a compaction; only the soft line waits for them.
@@ -138,7 +145,7 @@ export function createPcic(deps: Deps) {
     const used = num(s.lastUsage?.contextWindowUsedTokens);
     const tokens = used ? used : num(store.session(a.id)?.contextTokens) || null;
     if (tokens === null) return "unknown_context";
-    if (tokens < (kind === "soft" ? cfg.softTokens : kind === "hard" ? cfg.hardTokens : cfg.minContextTokens)) return "small";
+    if (tokens < (kind === "soft" ? cfg.softTokens : kind === "hard" ? (seat ? cfg.seatHardTokens : cfg.hardTokens) : cfg.minContextTokens)) return "small";
     a.tokens = tokens;
     if (strict && kind === "idle" && effTtl(a, store.session(a.id)) <= 300 && cfg.ttlSeconds > 600) return "ttl_5m";
     return null;
@@ -179,6 +186,13 @@ export function createPcic(deps: Deps) {
     return own;
   }
 
+  /** g12-R70: the turn's first user message is G12's idle turn (by its message id); none yet counts as G12's, as in R16. */
+  async function g12OwnTurn(a: Agent, turnId: string | null): Promise<boolean> {
+    let first: { text: string; messageId: string | null } | null = null;
+    try { if (turnId) first = turnFirstUser(await handle(a.id).timeline.refetch({ direction: "tail", limit: 20, wholeTurns: true }), turnId); } catch {}
+    return first === null || (first.messageId?.startsWith(`${MSG_PREFIX}g12idle-`) ?? false);
+  }
+
   const hooks = {
     async "agent.open.before"({ request }: any, ctx: any) {
       if (ctx?.paseo) void startIfNeeded(ctx.paseo);
@@ -197,6 +211,7 @@ export function createPcic(deps: Deps) {
         if (ctx?.paseo) await startIfNeeded(ctx.paseo);
         const a = mk(agent.id, agent.cwd, null as any, agent.parentAgentId ?? null);
         if (await ownTurn(a, turnId ?? null)) { a.ownActive = true; return; }
+        if (a.g12Own > 0 && (await g12OwnTurn(a, turnId ?? null))) { a.g12Own--; a.ownActive = true; return; } // g12-R70: the seat's idle turn is pcic's own
         if (a.job) { a.job.foreign = true; if (now() - a.job.lastSendAt <= 2000) store.hist({ agent: a.id, event: "race" }); }
         a.state = "active"; a.turnStart = now(); a.force = null; // a new turn: the size is judged again at its end
       } catch { log("pcic: turn.before failed"); }
@@ -223,6 +238,7 @@ export function createPcic(deps: Deps) {
         const rec = store.session(a.id);
         const fresh = rec && a.turnStart !== null && (num(rec.writtenAt) ?? 0) >= a.turnStart && num(rec.lastAssistantAt) !== null;
         schedule(a, fresh ? (rec as SessionRecord).lastAssistantAt : now());
+        a.g12TurnStart = a.turnStart; // g12-R68: a separate copy; turnStart itself is nulled as before
         a.turnStart = null;
         try { await g12.afterTurn(a, snap); } catch { log("pcic: g12 turn.after failed"); } // g12-R60: polled once per turn end, before the cost size check
         await afterTurn(a);
@@ -245,8 +261,16 @@ export function createPcic(deps: Deps) {
       else if (a.lastTokens !== null && tok < a.lastTokens * 0.6) writeCompactionLog({ agent: a.id, before_tokens: a.lastTokens, after_tokens: tok, trigger: "manual", background: num(s?.backgroundWork?.count) ?? 0 }); // heuristic: a drop of 40% with no pcic job is the owner's /compact
       a.lastTokens = tok;
     }
-    if (!cfg.forceCompact || tok === null || workerLabels(a.labels) || !coordinator(a)) return;
-    const level = tok >= cfg.hardTokens ? "hard" : tok >= cfg.softTokens ? "soft" : null;
+    const seat = g12.seat(a);
+    if (seat) { // g12-R71: a seat's hard line is seatHardTokens (G12's own line comes first); its soft line is one quiet line, not a /compact
+      if (tok === null || tok < cfg.softTokens) a.seatSoftNoted = false;
+      else if (tok < cfg.seatHardTokens) {
+        if (!a.seatSoftNoted) { a.seatSoftNoted = true; store.hist({ agent: a.id, event: "seat_soft_line" }); void sender.say(a.id, SEAT_SOFT_LINE.replace("{soft}", `${Math.round(cfg.softTokens / 1000)}K`), `${MSG_PREFIX}g12soft-${a.id}-${now()}`); }
+        return;
+      }
+    }
+    if (!cfg.forceCompact || tok === null || (!seat && (workerLabels(a.labels) || !coordinator(a)))) return;
+    const level = tok >= (seat ? cfg.seatHardTokens : cfg.hardTokens) ? "hard" : tok >= cfg.softTokens ? "soft" : null;
     if (!level) return;
     const t = now();
     if (a.lastForceAt && (a.turnsSince < cfg.forceCooldownTurns || t - a.lastForceAt < cfg.forceCooldownMinutes * 60e3)) { if (!a.coolNoted) { a.coolNoted = true; store.hist({ agent: a.id, event: "skipped", reason: "cooldown" }); } return; }
@@ -330,7 +354,11 @@ export function createPcic(deps: Deps) {
           const why = await check(a);
           if (a.state !== "idle_wait") continue;
           if (why === "opted_out") { a.state = "untracked"; continue; } // R35: a label read at the check
+          if (why === "not_idle" && g12.busy(a.id)) continue; // g12-R70: G12's idle turn or clear is running; the next sweep looks again
           if (why) { skip(a, why); continue; }
+          // g12-R70: an enrolled seat gets G12's idle trigger first; the cost idle job runs only on a sweep where G12 refused
+          if ((await g12.idle(a)) === "taken") continue;
+          if (a.state !== "idle_wait") continue;
           a.state = "queued"; store.hist({ agent: a.id, event: "scheduled" });
         }
       }
@@ -353,7 +381,7 @@ export function createPcic(deps: Deps) {
       if (why) { skip(a, why); continue; }
       starts.push(t); lastStart = t;
       a.state = cfg.checkpoint === "awt" && store.session(a.id)?.awtDir ? "checkpoint" : "compact"; a.trigger = "idle";
-      const p: Promise<void> = runJob({ a, cfg: () => cfg, store, sender, now, check, finish, handle, newJob: newJob(a), stateFile: stateFileOf(a) })
+      const p: Promise<void> = runJob({ a, cfg: () => cfg, store, sender, now, check, finish, handle, newJob: newJob(a), stateFile: stateFileOf(a), recordsDone: a.recordsDoneAnchor === a.anchor })
         .catch(() => log("pcic: job failed")).finally(() => { inflight.delete(p); if (a.job) a.job = null; });
       inflight.add(p);
     }
@@ -380,7 +408,7 @@ export function createPcic(deps: Deps) {
     start: (p: PaseoLike) => startIfNeeded(p),
     state: (id: string) => agents.get(id),
     config: () => cfg,
-    idle: async () => { while (inflight.size) await Promise.allSettled([...inflight]); },
+    idle: async () => { while (inflight.size) await Promise.allSettled([...inflight]); await g12.settle(); while (inflight.size) await Promise.allSettled([...inflight]); },
     /** R39 */
     cleanup: () => { closed = true; for (const w of watchers) { try { w.close(); } catch {} } watchers.clear(); sender.killChildren(); store.close(); },
   };

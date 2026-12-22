@@ -17,6 +17,14 @@ export const SEED_MAX_BYTES = 98304; // seed cap; exit 3 = seed failed = no clea
 export const EFFECT = (state: string, id = "e-1") => ({ id, state, target: "slack:#eng" });
 export const SEED = "Use the ens-worker skill.\nGround rules: see PERSONAS.md.\n```Working traits\nThese never override the brief or the ground rules.\n```\nTASK G12.T1 r1 (fixture brief)\n";
 export const SEED_FAIL_CODE = 3;
+// Seats (g12-R67..R75). `ens state --json` as read on the box 22-Dec (items, runs, tasks); `prev_agent` on a seat run is ens-core P9's.
+//   ens seed <goal>.SEAT/r<n> --instance <k> --handoff <path>   -> exit 3 brief changed, exit 2 handoff refused (P9 design §1.3)
+//   awt list notes --json --dir <d>  -> [{id, kind: promise|work|wait|child|watch, open, text}] (awt P2 `note --open`; assumed shape)
+export const SEAT_LINEAGE = "G3.SEAT/r1";
+export const SEAT_LABELS = { "ens.state": "awt", "ens/lineage": SEAT_LINEAGE, "ens.role": "backend" };
+export const STATE = (over: Record<string, unknown> = {}) => ({ lines: 1, goals: {}, items: {}, runs: {}, tasks: {}, ...over });
+export const ITEM = (id: string, over: Record<string, unknown> = {}) => ({ id, state: "sent", kind: "identity", title: "tap", place: "phone", minutes: 1, goal: "G3", ...over });
+export const NOTE = (kind: string, text: string, over: Record<string, unknown> = {}) => ({ id: `n-${kind}-${text.length}`, kind, open: true, text, ...over });
 
 /** A fake `ens` and `awt` in `<dir>/bin`, driven by files in `<dir>/state`. Every call is appended to `<dir>/state/calls`. */
 export function fakeTools(dir: string) {
@@ -28,18 +36,20 @@ export function fakeTools(dir: string) {
     `case "$1 $2" in`,
     `  "lineage show") cat "${st}/show.json" 2>/dev/null || exit 1 ;;`,
     `  "lineage requests") cat "${st}/requests.json" 2>/dev/null || echo "[]" ;;`,
-    `  *) if [ "$1" = seed ]; then if [ -f "${st}/seed.fail" ]; then exit ${SEED_FAIL_CODE}; fi; cat "${st}/seed.txt"; else exit 2; fi ;;`,
+    `  "state --json") cat "${st}/state.json" ;;`,
+    `  *) if [ "$1" = seed ]; then if [ -f "${st}/seed.code" ]; then exit $(cat "${st}/seed.code"); fi; if [ -f "${st}/seed.fail" ]; then exit ${SEED_FAIL_CODE}; fi; cat "${st}/seed.txt"; else exit 2; fi ;;`,
     `esac`,
   ].join("\n"));
   const awt = write("awt", [
     `echo "awt $*" >> "${st}/calls"`,
     `case "$1 $2" in`,
     `  "list refs") cat "${st}/refs.json" 2>/dev/null || echo "[]" ;;`,
+    `  "list notes") if [ -f "${st}/notes.fail" ]; then exit 1; fi; cat "${st}/notes.json" 2>/dev/null || echo "[]" ;;`,
     `  "list effects") echo "awtdir=$AWT_DIR" >> "${st}/calls"; if [ -f "${st}/effects.fail" ]; then exit 1; fi; cat "${st}/effects.json" 2>/dev/null || echo "[]" ;;`,
-    `  *) if [ "$1" = resume ]; then echo "AWT-RESUME-FIXTURE"; else exit 2; fi ;;`,
+    `  *) if [ "$1" = resume ]; then if [ -f "${st}/resume.txt" ]; then cat "${st}/resume.txt"; else echo "AWT-RESUME-FIXTURE"; fi; else exit 2; fi ;;`,
     `esac`,
   ].join("\n"));
   const set = (name: string, v: unknown) => writeFileSync(join(st, name), typeof v === "string" ? v : JSON.stringify(v));
-  set("show.json", SHOW()); set("requests.json", []); set("seed.txt", SEED); set("refs.json", []); set("effects.json", []);
+  set("show.json", SHOW()); set("requests.json", []); set("seed.txt", SEED); set("refs.json", []); set("effects.json", []); set("state.json", STATE());
   return { ens, awt, state: st, set };
 }

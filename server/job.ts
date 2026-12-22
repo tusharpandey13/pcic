@@ -17,20 +17,40 @@ export interface JobCtx {
   newJob: (anchor: number) => Job;
   /** R64: the agent's state file, or null when none is known (the job then behaves as before). */
   stateFile?: string | null;
+  /** g12-R70: a checkpoint turn for this compaction was already sent (the seat's G12 idle turn); send no second one. */
+  recordsDone?: boolean;
 }
 
 const failCode = (o: Outcome, job: Job): string => (o.kind === "failed" ? job.ownOutcome?.code ?? o.code : o.kind === "timeout" ? "timeout" : "send_failed");
 const mtimeOf = (p: string): number => { try { return statSync(p).mtimeMs; } catch { return -1; } };
 const instructionFor = (keepList: string, sf: string | null) => (sf ? `${keepList} State file: ${sf}` : keepList);
 
+/** cost-R64: the agent's last work before the records turn: the newest assistant entry in its transcript, else the session record. Null when unknown. */
+async function lastWorkAt(c: JobCtx): Promise<number | null> {
+  const rec = c.store.session(c.a.id);
+  try { if (rec?.transcriptPath) { const t = await readTail(rec.transcriptPath); if (t.last?.at != null) return t.last.at; } } catch {}
+  return typeof rec?.lastAssistantAt === "number" ? rec.lastAssistantAt : null;
+}
+/** cost-R64: the reply of the records turn says DONE (its last assistant text, from the timeline). */
+async function saidDone(c: JobCtx): Promise<boolean> {
+  let page: unknown = null;
+  try { page = await c.handle(c.a.id).timeline.refetch({ direction: "tail", limit: 20 }); } catch { return false; }
+  const rs = rows(page);
+  let from = -1;
+  rs.forEach((r, i) => { if (r.type === "user_message" && r.text.startsWith("[pcic checkpoint]")) from = i; }); // only the reply to the latest records turn
+  const replies = rs.slice(from + 1).filter((r) => r.type === "assistant_message");
+  return /^\s*DONE\b/.test(replies.at(-1)?.text ?? "");
+}
+
 /**
- * R64: the records turn. With a state file the agent must write its open items there; the file's mtime moving past its value
- * before the request is the proof of the write (a reply of DONE proves nothing). One retry, then the job goes on as `stale`.
+ * cost-R64 (r3): the records turn. With a state file the agent must write its open items there. The retry is skipped only when both
+ * hold: the reply says DONE, and the file's mtime is at least as new as the agent's last work before the records turn (so a write
+ * made just before the request counts, and a DONE with an old file does not). Otherwise one retry, then the job goes on as `stale`.
  * Returns `fail` (the job's result and event) or the records state.
  */
 async function recordsStep(c: JobCtx, job: Job, text: string, sf: string | null, t0: number): Promise<{ fail: [string, Ev] } | { records: "ok" | "stale" | null }> {
   const { a, sender, now, store } = c, cfg = c.cfg();
-  const before = sf ? mtimeOf(sf) : -1;
+  const work = sf ? await lastWorkAt(c) : null;
   for (let i = 0; i < (sf ? 2 : 1); i++) {
     const why = await c.check(a);
     if (why) return { fail: [`aborted_${why}`, { event: "aborted", reason: why }] };
@@ -40,7 +60,8 @@ async function recordsStep(c: JobCtx, job: Job, text: string, sf: string | null,
     if (job.foreign) return { fail: ["aborted_user", { event: "aborted", reason: "user" }] };
     if (out.kind !== "completed" || job.ownOutcome) { const code = job.ownOutcome?.code ?? failCode(out, job); return { fail: [`checkpoint_failed:${code}`, { event: "checkpoint_failed", reason: code }] }; }
     store.hist({ agent: a.id, event: "checkpoint_ok", ms: now() - t0 });
-    if (!sf || mtimeOf(sf) > before) return { records: sf ? "ok" : null };
+    if (!sf) return { records: null };
+    if (work !== null && mtimeOf(sf) >= work && (await saidDone(c))) return { records: "ok" };
   }
   return { records: "stale" };
 }
@@ -63,7 +84,9 @@ export async function runJob(c: JobCtx): Promise<void> {
   try { store.writeJob(a.id, { jobId: job.id, anchor, phase: a.state, startedAt: t0 }); } catch {}
   const sf = c.stateFile ?? null; a.sf = !!sf; a.records = null; a.nudged = null;
   try {
-    if (sf) { // R64: a known state file replaces the awt checkpoint with the checked records turn
+    if (c.recordsDone) { // g12-R70: the seat's G12 idle turn already was this compaction's one checkpoint turn
+      store.hist({ agent: a.id, event: "checkpoint_skipped", reason: "g12_idle_turn" });
+    } else if (sf) { // R64: a known state file replaces the awt checkpoint with the checked records turn
       const r = await recordsStep(c, job, stateRecordsText(sf), sf, t0);
       if ("fail" in r) return done(r.fail[0], r.fail[1]);
       a.records = r.records;

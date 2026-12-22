@@ -14,14 +14,16 @@ const settingsPath = (env = process.env) => join(env.CLAUDE_CONFIG_DIR || join(e
 const q = (s) => JSON.stringify(s);
 
 /** The five entries, by event (R28, D5, R57). SessionStart `clear` prints the awt brief after /clear, only when AWT_DIR is set; SessionStart `compact` ends a checkpoint's limits. */
-export function entries() {
+export function entries(env = process.env) {
   const cmd = (ev) => `${q(process.execPath)} ${q(join(HERE, "pcic.mjs"))} hook ${ev} # ${MARK}`;
+  // g12-R75: with config clearHook "pcic" the clear entry runs pcic's hook, which prints nothing while a seed is being sent
+  const clear = loadConfig(env).clearHook === "pcic" ? cmd("SessionStart") : `[ -z "$AWT_DIR" ] || awt resume --hook --framed # ${MARK}`;
   return {
     UserPromptSubmit: [{ hooks: [{ type: "command", timeout: 5, command: cmd("UserPromptSubmit") }] }],
     Stop: [{ hooks: [{ type: "command", timeout: 5, command: cmd("Stop") }] }],
     PreCompact: [{ hooks: [{ type: "command", timeout: 10, command: cmd("PreCompact") }] }],
     SessionStart: [
-      { matcher: "clear", hooks: [{ type: "command", timeout: 10, command: `[ -z "$AWT_DIR" ] || awt resume --hook --framed # ${MARK}` }] },
+      { matcher: "clear", hooks: [{ type: "command", timeout: 10, command: clear }] },
       { matcher: "compact", hooks: [{ type: "command", timeout: 5, command: cmd("SessionStart") }] },
     ],
   };
@@ -105,6 +107,7 @@ function doctor(env = process.env) {
   const missing = ws.filter(([ev, m]) => !entriesOf(ev).some((e) => e?.matcher === m && Array.isArray(e.hooks) && e.hooks.some(ours))).map(([ev, m]) => (m ? `${ev} ${m}` : ev));
   missing.length ? bad(`pcic hook entries missing: ${missing.join(", ")}`, "pcic install") : ok(`pcic hooks installed (${ws.length} entries)`);
   if (awtClear) ok("SessionStart clear brief provided by awt");
+  if (awtClear && loadConfig(env).clearHook === "pcic") bad("clearHook is pcic but awt's own SessionStart clear hook prints the brief, also while a G12 seed is sent (g12-R75)", "give awt's clear hook the same seeding check, or remove it and run pcic install");
   list("SessionStart").some((h) => String(h.command ?? "").includes(AWT_MARK)) ? ok("awt compact hook present") : bad("awt's SessionStart compact hook is not installed; the awt brief would be missing after compaction", "awt init --hooks claude");
   env.AWT_COMPACT_BRIEF === "1" ? bad("AWT_COMPACT_BRIEF=1 is set; the brief would arrive twice", "unset AWT_COMPACT_BRIEF in the daemon environment") : ok("AWT_COMPACT_BRIEF not set");
   const home = pcicHome(env);

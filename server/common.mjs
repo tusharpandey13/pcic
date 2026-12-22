@@ -18,6 +18,18 @@ export const nowMs = (env = process.env) => {
 /** R3: the hook acts only for Paseo-launched agents that are not opted out. */
 export const hookActive = (env = process.env) => !!env.PASEO_AGENT_ID && env.PCIC_OFF !== "1";
 
+/** Sentinel's shared directory (seeding signals, alarm inbox) and its state database. Overridable in config `g12`. */
+export const SENTINEL_DATA = "/var/lib/paseo/.paseo/plugin-data/sentinel";
+export const SEEDING_DIR = join(SENTINEL_DATA, "shared", "seeding");
+/** g12-R75: true while `<seedingDir>/<agentId>` holds a deadline in the future: pcic is sending this agent its seed. */
+export function seedingActive(dir, agentId, now) {
+  try {
+    const raw = readFileSync(join(dir, safeName(agentId)), "utf8").trim();
+    if (!/^\d{10,16}$/.test(raw)) return false;
+    return Number(raw) > now;
+  } catch { return false; }
+}
+
 /** The default `/compact` instruction for a forced compaction: what a coordinator must keep, and what it may drop. */
 export const KEEP_LIST = "Keep, as short lines: (1) who I am: role, parent, owner, current top goal; (2) open work: each agent I own with its id, task and expected result, and each open watch, expect, Sentinel or schedule id; (3) open questions to the owner with their ids, and promises I made; (4) decisions taken since the last record, each with the path or commit where it is written; (5) the paths of my state files, so I re-read them instead of remembering them. Drop: tool output, file contents, message bodies already acted on, finished threads, and how a past result was reached.";
 
@@ -38,6 +50,8 @@ export const SCHEMA = {
   forceCooldownTurns: [20, int(0)], forceCooldownMinutes: [30, int(0)], keepList: [KEEP_LIST, str],
   compactionsLog: ["/var/lib/paseo/.paseo/plugin-data/sentinel/shared/compactions.log", str],
   stateFile: ["", str], // a path template with {agentId} and {agentShort}; "" means none (the label pcic.state-file still applies)
+  seatHardTokens: [220000, int(1)], // g12-R71: the hard line for an enrolled seat (G12 on), above G12's own seat line
+  clearHook: ["shell", (v) => v === "shell" || v === "pcic"], // g12-R75: "pcic" installs the SessionStart clear entry that stays quiet while a seed is being sent
   // $/M tokens per model family, from the Anthropic pricing page (18-Nov-2026). Matched by regex on the model id, first hit wins.
   prices: [null, (v) => v === null || (typeof v === "object" && !Array.isArray(v))],
   // G12 (R58..R66): clear-and-respawn. One flag, `g12.enabled`, default false: with it off nothing below runs. Other keys are optional.

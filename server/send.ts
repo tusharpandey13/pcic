@@ -5,7 +5,7 @@ import { pcicMessageId } from "../shared/cold-card.js";
 
 export interface Snap {
   id?: string; provider?: string; cwd?: string; status?: string; activeTurn?: unknown; pendingPermissions?: unknown[];
-  backgroundWork?: { count?: number }; archivedAt?: string | null; labels?: Record<string, string>; internal?: boolean; background?: boolean;
+  backgroundWork?: { count?: number; runningCount?: number }; archivedAt?: string | null; labels?: Record<string, string>; internal?: boolean; background?: boolean;
   lastUsage?: Record<string, unknown>; updatedAt?: string; runtimeInfo?: { model?: string | null } | null;
 }
 export interface RunResult { status: string; error?: string | null }
@@ -17,6 +17,8 @@ export interface Handle {
   waitForFinish(ms?: number): Promise<RunResult>;
   archive(): Promise<unknown>;
   timeline: { refetch(o?: Record<string, unknown>): Promise<unknown> };
+  /** Paseo's queue of not-yet-started messages (newer clients). Used only to withdraw a queued seed after a failed /clear. */
+  queue?: { withdraw(messageId: string): Promise<unknown> };
 }
 export interface PaseoLike {
   agents: { ref(id: string): Handle; list(o?: Record<string, unknown>): Promise<{ entries: unknown[] }> };
@@ -74,6 +76,26 @@ export function makeSender(d: SenderDeps) {
       } catch { return { kind: "send_failed" }; }
     },
     checkpoint(id: string, text: string, timeoutS: number, messageId?: string): Promise<Outcome> { return this.turn(id, text, timeoutS, messageId); },
+    /**
+     * g12-R73: one turn queued behind the agent's current one (the seed behind `/clear`), resolving when that turn ends. The send is
+     * issued before the first await, so a call made right after `turn()` lands in Paseo's queue in that order. `send_failed` means
+     * the message was not accepted.
+     */
+    async queueTurn(id: string, text: string, timeoutS: number, messageId: string): Promise<Outcome> {
+      const p = d.paseo(); if (!p) return { kind: "send_failed" };
+      const h = p.agents.ref(id);
+      const o = { activeTurnBehavior: "queue", messageId };
+      try {
+        // a rejected run() is reported as send_failed; the caller re-sends under the same message id, which Paseo deduplicates
+        if (mode() === "plugin") return await race(h.run(text, o).then(fromRun, (): Outcome => ({ kind: "send_failed" })), timeoutS * 1000);
+        await new Promise<void>((ok, no) => {
+          const env = { ...d.env }; for (const k of IDENTITY) delete env[k];
+          const c = execFile(d.cfg().paseoBin, ["agent", "send", "--behavior", "queue", id, text], { env, timeout: d.cliTimeoutMs ?? 30000, killSignal: "SIGKILL" }, (err) => { children.delete(c); err ? no(err) : ok(); });
+          children.add(c); c.stdin?.end();
+        });
+      } catch { return { kind: "send_failed" }; }
+      return await race(h.waitForFinish(timeoutS * 1000).then(fromRun), timeoutS * 1000);
+    },
     /** Sends one text and does not wait for the turn (the owner's own prompt, R47). True when the send was accepted. */
     async say(id: string, text: string, messageId?: string): Promise<boolean> {
       const p = d.paseo(); if (!p) return false;

@@ -4,7 +4,7 @@ import { execFile } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { readdirSync, rmSync, statSync } from "node:fs";
 import { join } from "node:path";
-import { atomicWrite, createExcl, hookActive, loadConfig, nowMs, num, pcicHome, priceFor, readJson, record, safeName } from "../server/common.mjs";
+import { SEEDING_DIR, atomicWrite, createExcl, hookActive, loadConfig, nowMs, num, pcicHome, priceFor, readJson, record, safeName, seedingActive } from "../server/common.mjs";
 import { cardLine, writeCard } from "../server/card.mjs";
 import { lastUserText, readTail, tailLines } from "../server/transcript.mjs";
 
@@ -163,8 +163,23 @@ async function guard(input, env, cfg, home) {
   return { code: 2, stdout: "", stderr: blockMessage({ idleS, ttlS, tokens, model: last.model, cfg, prompt, card }) + "\n" };
 }
 
+/** g12-R75: after `/clear`, the awt brief, unless pcic is sending this agent its seed (which carries `awt resume` itself): then nothing. */
+async function sessionClear(env, cfg, home) {
+  const dir = typeof cfg.g12?.seeding_dir === "string" && cfg.g12.seeding_dir ? cfg.g12.seeding_dir : SEEDING_DIR;
+  if (seedingActive(dir, env.PASEO_AGENT_ID, nowMs(env))) { record(home, { agent: env.PASEO_AGENT_ID, event: "clear_brief_quiet", reason: "seeding" }, { now: nowMs(env), log: quiet }); return PASS; }
+  if (!env.AWT_DIR) return PASS;
+  const out = await new Promise((done) => {
+    try {
+      const p = execFile("awt", ["resume", "--hook", "--framed"], { env, timeout: 8000, killSignal: "SIGKILL", encoding: "utf8", maxBuffer: 4 * 1024 * 1024 }, (err, o) => done(err ? "" : String(o)));
+      p.stdin?.end();
+    } catch { done(""); }
+  });
+  return out ? { code: 0, stdout: out, stderr: "" } : PASS;
+}
+
 /** R57: after a compaction that followed a pcic checkpoint, say the checkpoint is over. The marker is used once and expires after 10 min. */
-async function sessionStart(input, env, _cfg, home) {
+async function sessionStart(input, env, cfg, home) {
+  if (input.source === "clear") return sessionClear(env, cfg, home);
   if (input.source !== "compact") return PASS;
   const file = join(home, "aftercheckpoint", `${safeName(env.PASEO_AGENT_ID)}.json`);
   const at = num(readJson(file)?.at);

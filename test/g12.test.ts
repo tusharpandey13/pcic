@@ -21,7 +21,8 @@ async function g12rig(o: { g12?: Record<string, unknown>; cfg?: Record<string, u
   const r = rig({ effects: o.effects === "stub" ? undefined : async () => "none", cfg: { minContextTokens: 1e9 } });
   const tools = fakeTools(join(r.t.dir, "tools"));
   const seeding = join(r.t.dir, "seeding"), alarms = join(r.t.dir, "alarm-inbox.jsonl");
-  writeConfig(r.t, { staggerSeconds: 0, minContextTokens: 1e9, g12: { enabled: true, ens_bin: tools.ens, awt_bin: tools.awt, seeding_dir: seeding, alarm_inbox: alarms, tokens: 1e9, ...o.g12 }, ...o.cfg });
+  // scope "all": these tests cover G12 on task lineages; the seat-only default (g12-R67) is covered in g12-seat.test.ts
+  writeConfig(r.t, { staggerSeconds: 0, minContextTokens: 1e9, g12: { enabled: true, scope: "all", ens_bin: tools.ens, awt_bin: tools.awt, seeding_dir: seeding, alarm_inbox: alarms, tokens: 1e9, ...o.g12 }, ...o.cfg });
   r.paseo.add(ID, { labels: o.label === false ? {} : { "ens/lineage": LINEAGE }, ...o.snap });
   await r.pcic.start(r.paseo);
   return { r, tools, seeding, alarms, log: join(r.t.home, "lineage.jsonl") };
@@ -151,7 +152,7 @@ test("T68 e2e: trigger -> notice -> self handoff -> end and start rows and seedi
   let atClear: { rows: string[]; seeding: string | null } | null = null;
   const orig = g.r.paseo.onSend;
   g.r.paseo.onSend = async (id, text) => {
-    if (text === "/clear") atClear = { rows: readLineageLog(g.log).map((x) => x.event_id), seeding: existsSync(join(g.seeding, ID)) ? readFileSync(join(g.seeding, ID), "utf8").trim() : null };
+    if (text === "/clear" && !atClear) atClear = { rows: readLineageLog(g.log).map((x) => x.event_id), seeding: existsSync(join(g.seeding, ID)) ? readFileSync(join(g.seeding, ID), "utf8").trim() : null };
     await orig(id, text);
   };
   await g.r.turn(ID); // trigger fires, notice sent
@@ -162,7 +163,7 @@ test("T68 e2e: trigger -> notice -> self handoff -> end and start rows and seedi
   await sweep(g);
   assert.deepEqual(texts(g).slice(1, 2), ["/clear"]);
   assert.deepEqual(atClear!.rows, [`${LINEAGE}#0:end`, `${LINEAGE}#1:start`]);
-  assert.equal(atClear!.seeding, String(tClear + 60000));
+  assert.equal(atClear!.seeding, String(tClear + 120_000 + 60000), "g12-R73: the signal covers clear_timeout_s plus seeding_ms");
   const seedMsg = g.r.paseo.sent[2];
   assert.ok(seedMsg.text.startsWith(SEED.trimEnd())); assert.match(seedMsg.text, /AWT-RESUME-FIXTURE/);
   assert.match(String(seedMsg.opts?.messageId), /^pcic-g12seed-/); assert.match(String(g.r.paseo.sent[1].opts?.messageId), /^pcic-g12clear-/);
