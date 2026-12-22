@@ -470,6 +470,76 @@ test("g12-R69 T110 r2 D6 and N2: a locked lineage drops the seat's request; a ha
   l.r.cleanup();
 });
 
+// ---- r3 (critic G12.P7crit-r2: R2-1, R2-2, queue-order self-check) -------------------------------------------------------
+/** A seat whose first seed send was refused: seedPending stays set, nothing was delivered. */
+async function seedRefused(): Promise<S> {
+  const s = await seatRig();
+  let n = 0; const base = s.r.paseo.onSend;
+  s.r.paseo.onSend = async (id, text) => { if (text === "/clear" && n++ === 0) s.r.paseo.sendThrows = true; await base(id, text); };
+  await s.r.turn(ID); await announce(s); await sweep(s);
+  s.r.paseo.sendThrows = false;
+  assert.ok(stateOf(s).seedPending);
+  return s;
+}
+test("g12-R73 T111 r3 R2-1: seedPending, no session change and the agent worked since: no /clear, no seed, one seed_stale_context alarm; a running turn sends nothing", async () => {
+  const s = await seedRefused();
+  await s.r.turn(ID, { text: "ZQX-PROMPT the owner talks to the old context" });
+  const before = texts(s).length;
+  await sweep(s); await sweep(s);
+  assert.deepEqual(texts(s).slice(before), [], "no /clear and no seed");
+  assert.equal(stateOf(s).seedPending, null);
+  assert.equal(readLineageLog(s.log).filter((x) => x.kind === "seed_stale_context").length, 1);
+  assert.equal(readFileSync(s.alarms, "utf8").split("\n").filter((l) => l.includes("seed_stale_context")).length, 1);
+  s.r.cleanup();
+  const r = await seedRefused(); // a turn is running when the tick comes: nothing is sent
+  await r.r.call("agent.turn.before", { agent: { id: ID, provider: "claude", cwd: "/tmp/parsekit" }, turnId: "t-run" });
+  const b2 = texts(r).length; await sweep(r);
+  assert.deepEqual(texts(r).slice(b2), []); assert.ok(stateOf(r).seedPending);
+  r.r.cleanup();
+});
+test("g12-R73 T112 r3 R2-2: the seed is found after 300 later timeline entries; a restarted pcic sends nothing again", async () => {
+  const s = await seatRig();
+  await s.r.turn(ID); await announce(s); await sweep(s);
+  for (let i = 0; i < 150; i++) { s.r.paseo.say(ID, "assistant_message", `step ${i}`); s.r.paseo.say(ID, "user_message", `tool result ${i}`); }
+  const st = stateOf(s); const saved = readFileSync(join(s.r.t.home, "lineages", "G3.SEAT_r1.seed"), "utf8");
+  st.seedPending = { nid: `${SEAT_LINEAGE}#1`, sha: sha(saved), at: s.r.clock.now(), tries: 0 };
+  writeFileSync(join(s.r.t.home, "lineages", "G3.SEAT_r1.json"), JSON.stringify(st));
+  const sent0 = texts(s).length;
+  const p2 = createPcic({ env: s.r.t.env, now: s.r.clock.now, timer: s.r.clock.timer, log: () => {}, effects: async () => "none" });
+  await p2.start(s.r.paseo); await p2.sweep(); await settle(); await p2.idle(); await settle();
+  assert.equal(texts(s).length, sent0); assert.equal(stateOf(s).seedPending, null);
+  p2.cleanup(); s.r.cleanup();
+});
+test("g12-R73 T113 r3 queue order self-check: a seed that is not the first message after /clear keeps seedPending with a seed_alarm row; one wiped by a late /clear is re-sent", async () => {
+  // (a) another user message lands between /clear and the seed: alarm, then the next tick finds the seed in the cleared session
+  const a = await seatRig();
+  const baseA = a.r.paseo.onSend;
+  a.r.paseo.onSend = async (id, text) => { if (text === "/clear") a.r.paseo.say(ID, "user_message", "ZQX-PROMPT owner got in first"); await baseA(id, text); };
+  await a.r.turn(ID); await announce(a); await sweep(a);
+  assert.ok(stateOf(a).seedPending, "kept");
+  assert.equal(readLineageLog(a.log).filter((x) => x.event === "seed_alarm" && /not the first/.test(x.line)).length, 1);
+  const na = texts(a).length; await sweep(a);
+  assert.equal(texts(a).length, na, "the seed is in the cleared session: nothing re-sent"); assert.equal(stateOf(a).seedPending, null);
+  a.r.cleanup();
+  // (b) the seed lands before /clear (Paseo did not keep the order): it is wiped, so the next tick clears again and re-seeds
+  const b = await seatRig();
+  const ref = b.r.paseo.agents.ref; let release!: () => void; const gate = new Promise<void>((ok) => (release = ok)); let first = true;
+  b.r.paseo.agents.ref = (id: string) => { const h = ref(id); return { ...h, run: async (text: string, o?: Record<string, unknown>) => {
+    if (text === "/clear" && first) { first = false; await gate; return h.run(text, o); }
+    if (o?.activeTurnBehavior === "queue") { const r = h.run(text, o); release(); return r; }
+    return h.run(text, o);
+  } }; };
+  await b.r.turn(ID); await announce(b); await sweep(b);
+  const order = texts(b).filter((x) => x === "/clear" || x.startsWith(SEED.trimEnd()));
+  assert.equal(order[0].startsWith(SEED.trimEnd()), true, "the seed went first");
+  assert.ok(stateOf(b).seedPending); assert.ok(readLineageLog(b.log).some((x) => x.event === "seed_alarm"));
+  await sweep(b);
+  const after = texts(b).filter((x) => x === "/clear" || x.startsWith(SEED.trimEnd()));
+  assert.deepEqual(after.slice(2).map((x) => x.slice(0, 6)), ["/clear", SEED.slice(0, 6)], "cleared again, then seeded");
+  assert.equal(stateOf(b).seedPending, null);
+  b.r.cleanup();
+});
+
 // ---- g12-R74, g12-R75 ------------------------------------------------------------------------------------------
 test("g12-R74 T101 a seat relabelled to r2: the old lineage gets one instance_end reason relabelled; the new lineage starts at #0", async () => {
   const s = await seatRig();

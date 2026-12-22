@@ -26,6 +26,7 @@ export const G12_DEFAULTS = {
   scope: "seats" as "seats" | "all", seat_tokens: 180000, appended_cap_bytes: 24 * 1024, seeding_touch_ms: 60000, seed_turn_max_s: 900,
   awt_home: "" as string, // where a seat's handoff file must live; default the agent's awt dir
   sentinel_db: join(SENTINEL_DATA, "state-v2.sqlite"),
+  timeline_window: 2000, // r3: timeline entries read to find the seed after the clear
 };
 export type G12Cfg = typeof G12_DEFAULTS;
 const TRIGGER_KEYS = ["tokens", "wall_minutes", "turns", "defer_minutes", "action"] as const;
@@ -558,6 +559,12 @@ export function makeG12(d: G12Deps) {
           row({ event_id: `${nid}:seed_send_failed:${st.seedPending?.tries ?? 0}`, kind: "seed_send_failed", lineage_id: st.lineage, instance_id: nid, agent_id: a.id, at: new Date(d.now()).toISOString() });
           if (st.seedPending) st.seedPending.tries++;
           failed(st, "seed_send_failed"); // seedPending stays: the next tick re-sends it, byte for byte, under the same message id
+        } else if ((await seedPlace(a.id, nid, mid, text)) !== "first") {
+          // r3: the seed must be the first user message after the clear. Paseo 0.20.1 does not order two sends from one client
+          // (websocket-server.js dispatches each without awaiting the one before), so the seed can land before /clear (and be wiped) or
+          // behind another message. Keep seedPending: the next tick re-sends it when it is not in the cleared session.
+          row({ event_id: `${nid}:seed_alarm:not_first:${d.now()}`, kind: "seed_alarm", event: "seed_alarm", lineage_id: st.lineage, lineage: st.lineage, instance: nid, agent_id: a.id, line: "pcic: the seed is not the first user message after /clear", at: new Date(d.now()).toISOString() });
+          alarm(st, `seed_not_first:${nid}:${d.now()}`, `pcic g12: the seed of ${nid} was not the first message of the cleared session; pcic re-checks and re-sends it if it is missing`);
         } else {
           st.seedPending = null; st.streak = 0;
           hist(a.id, "g12_respawned", f?.reason ?? "resend");
@@ -747,13 +754,24 @@ export function makeG12(d: G12Deps) {
     // r2 D4: idempotent without relying on Paseo's message-id dedup (and the CLI path has no message id): a seed already in the
     // agent's timeline (by its message id or its exact text) was delivered; the mark is settled and nothing is sent again.
     const mid = `${MSG_PREFIX}g12seed-${safeName(sp.nid)}`;
-    if (await seedSeen(h, mid, text)) { st.seedPending = null; st.streak = 0; hist(a.id, "g12_seed_already_delivered", sp.nid); save(st); return; }
-    if (!lock(st)) return;
-    busy.add(a.id);
+    if ((await seedPlace(a.id, sp.nid, mid, text)) !== "absent") { st.seedPending = null; st.streak = 0; hist(a.id, "g12_seed_already_delivered", sp.nid); save(st); return; }
     // r2 D3: seed only a context that was cleared. With no proof of a session change since the clear started (a crash before /clear
     // reached Paseo, or a /clear whose new session has no record yet), /clear is sent again first: clearing an already empty session is harmless.
     const rec = d.store.session(a.id);
     const cleared = !!rec?.sessionId && !!st.prevSession && rec.sessionId !== st.prevSession;
+    // r3: ...but not when the agent has worked since: with no session change and a turn counted in this instance, the old context is
+    // live (Paseo restarted before /clear ran and the owner talked to it). A /clear would wipe those turns; leave it and raise an alarm.
+    if (!cleared && st.turns > 0) {
+      row({ event_id: `${sp.nid}:seed_stale_context`, kind: "seed_stale_context", lineage_id: st.lineage, instance_id: sp.nid, agent_id: a.id, turns: st.turns, at: new Date(d.now()).toISOString() });
+      alarm(st, `seed_stale_context:${sp.nid}`, `pcic g12: ${sp.nid} was never cleared and the agent has worked since; pcic sent no /clear and no seed. It runs on its old context; announce a safe point again`);
+      st.seedPending = null; save(st); return;
+    }
+    // r3: the idle check again after the awaits above, with no await from here to the send
+    try { await h.refresh(); } catch { return; }
+    const s2 = h.current();
+    if (!s2 || s2.archivedAt || (s2.status !== "idle" && s2.status !== "closed") || s2.activeTurn || a.turnStart !== null) return;
+    if (!lock(st)) return;
+    busy.add(a.id);
     hist(a.id, "g12_seed_resend", cleared ? "seed" : "clear_and_seed");
     let clearP: Promise<Outcome> | null = null;
     if (!cleared) {
@@ -763,13 +781,27 @@ export function makeG12(d: G12Deps) {
     } else signal(a.id, d.now() + 2 * g().seeding_touch_ms);
     track(deliver(a, st, text, sp.nid, clearP, null));
   }
-  /** r2 D4: the seed is in the agent's timeline already (its message id, or a user message with exactly its text). */
-  async function seedSeen(h: Handle, mid: string, text: string): Promise<boolean> {
+  /**
+   * r2 D4, r3: where the seed is in the agent's timeline, counted from the latest `/clear` pcic sent for this instance (its message id
+   * starts `pcic-g12clear-<nid>`): "first" (the first user message after it), "not_first" (after it, behind another user message),
+   * "absent" (not after it: never sent, or sent before the clear and so wiped). Without a clear marker in the window it is "first" when
+   * the seed is anywhere, else "absent". The read is bounded but wide (`g12.timeline_window`, 2000 entries), so a long seed turn
+   * cannot push the seed out of it (the earlier tail of 100 could).
+   */
+  async function seedPlace(agentId: string, nid: string, mid: string, text: string): Promise<"first" | "not_first" | "absent"> {
     let page: unknown = null;
-    try { page = await h.timeline.refetch({ direction: "tail", limit: 100 }); } catch { return false; }
+    try { page = await (d.paseo() as PaseoLike).agents.ref(agentId).timeline.refetch({ direction: "tail", limit: g().timeline_window }); } catch { return "absent"; }
     const entries = (page as { entries?: unknown })?.entries;
-    if (!Array.isArray(entries)) return false;
-    return entries.some((e: any) => e?.item?.type === "user_message" && (pcicMessageId(e.item) === mid || e.item.messageId === mid || e.item.text === text));
+    if (!Array.isArray(entries)) return "absent";
+    const users = entries.map((e: any) => e?.item).filter((i: any) => i?.type === "user_message");
+    const idOf = (i: any) => pcicMessageId(i) ?? (typeof i.messageId === "string" ? i.messageId : null);
+    const isSeed = (i: any) => idOf(i) === mid || i.text === text;
+    let clearAt = -1;
+    const base = `${MSG_PREFIX}g12clear-${safeName(nid)}`;
+    users.forEach((i: any, j: number) => { const x = String(idOf(i) ?? ""); if (x === base || x.startsWith(`${base}-r`)) clearAt = j; });
+    const after = clearAt >= 0 ? users.slice(clearAt + 1) : users;
+    const k = after.findIndex(isSeed);
+    return k < 0 ? "absent" : k === 0 || clearAt < 0 ? "first" : "not_first";
   }
 
   /** g12-R64: an instance that ended without a clean end gets its end event when first seen; it counts toward parking (g12-R65). */
