@@ -147,6 +147,20 @@ State lives in `PCIC_HOME`, default `${XDG_DATA_HOME:-~/.local/share}/pcic`. Set
 | `markerSeconds` | `600` | After a block, how long sending again passes with full context |
 | `prices` | `null` | Your own $/M prices, keyed by a substring of the model id: `{"input", "write5m", "write1h", "read", "output"}`. Used only for the guard's estimate |
 
+#### Aggressive compaction for enrolled seats (`g12`)
+
+These keys sit under `g12` in `config.json`, are read on every config reload (the next sweep or turn end, no plugin reload), and apply **only to an enrolled seat** (labels `ens.state=awt` and `ens/lineage=<goal>.SEAT/r<n>`) with `g12.enabled` true. Every other agent behaves exactly as before.
+
+| Key | Default | Meaning |
+|---|---|---|
+| `g12.seat_idle_seconds` | `null` (= `idleSeconds`, 55 min) | A seat goes idle-compact (G12 idle turn, then clear-and-respawn, else the cost job) after this many idle seconds. Target: `600` |
+| `g12.seat_min_tokens` | `null` (= `minContextTokens`, 100000) | The context floor for a seat's idle job. Target: `60000` |
+| `g12.seat_tokens` | `180000` | The seat's G12 notice line. `150000` is the target. pcic's own hard line for a seat (`seatHardTokens`, 220000) and the CC cap are not changed by it |
+
+Kill switch: remove the keys (the seat is back to 55 min, 100K and 180K at the next sweep), or set `g12.enabled` to `false` (all of G12 off, the seat keys with it). A value that is not a positive integer is ignored.
+
+A `pcic compact-me` request is read at the end of the turn that ran it and acted on at the next sweep tick: it waits for the turn to end plus at most `sweepSeconds` (30 s by default).
+
 To exclude one agent, give it the Paseo label `pcic=off`. To turn pcic off everywhere, set `"enabled": false`.
 
 `$PCIC_HOME/history.jsonl` has one line per event (`scheduled`, `skipped` with a reason, `checkpoint_ok`, `compacted` with tokens before and after, `guard_block`, and so on). It never holds prompts, replies, paths or cwd. Plugin output is in `paseo plugin logs pcic`.
