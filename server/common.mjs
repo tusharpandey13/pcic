@@ -109,7 +109,7 @@ export function createExcl(path) {
   try { closeSync(openSync(path, "wx")); return true; } catch (e) { if (e?.code === "EEXIST") return false; throw e; }
 }
 
-const FIELDS = ["agent", "event", "reason", "tokens", "pre", "post", "mode", "ms", "choice", "always", "trigger", "bg", "lineage", "bytes", "tokens_before", "tokens_after"];
+const FIELDS = ["agent", "event", "reason", "tokens", "pre", "post", "mode", "ms", "choice", "always", "trigger", "bg", "lineage", "bytes", "tokens_before", "tokens_after_first_turn"];
 const failed = new Set();
 /** R40: one JSON line per event, whitelisted fields only (no prompt, reply, path or cwd), rotated at 5 MB. A failure is logged once and changes nothing. */
 export function record(home, ev, { now = Date.now(), log = (m) => { process.stderr.write(m + "\n"); } } = {}) {

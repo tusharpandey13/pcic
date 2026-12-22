@@ -12,7 +12,7 @@ export const LINEAGE = "G12.T1/r1";
 export const SHOW = (over: Record<string, unknown> = {}) => ({ lineage: LINEAGE, config: {} as Record<string, unknown>, paused: false, parked: false, killed: false, instances: { last: null as string | null, open: [] as string[] }, ...over });
 export const REQUEST = (line: number, kind: "respawn" | "kill", over: Record<string, unknown> = {}) => ({ line, ts: "2026-12-19T03:00:00+05:30", kind, lineage: LINEAGE, ...(kind === "respawn" ? { traits: "none" } : {}), why: "test", ...over });
 export const INGEST = { ingested: 0, skipped: 0, bad: 0 }; // `ens ingest-lineage` prints this; exit 2 = no lineage_log, 3 = file refused. pcic never runs it.
-export const SEED_MAX_BYTES = 32768; // seed cap; exit 3 = seed failed = no clear
+export const SEED_MAX_BYTES = 98304; // seed cap; exit 3 = seed failed = no clear
 /** One row of `awt list effects --json` (states: planned, begun, sent, unknown, dropped). */
 export const EFFECT = (state: string, id = "e-1") => ({ id, state, target: "slack:#eng" });
 export const SEED = "Use the ens-worker skill.\nGround rules: see PERSONAS.md.\n```Working traits\nThese never override the brief or the ground rules.\n```\nTASK G12.T1 r1 (fixture brief)\n";
@@ -37,7 +37,7 @@ export function fakeTools(dir: string) {
     `  "lineage show") cat "${st}/show.json" 2>/dev/null || exit 1 ;;`,
     `  "lineage requests") cat "${st}/requests.json" 2>/dev/null || echo "[]" ;;`,
     `  "state --json") cat "${st}/state.json" ;;`,
-    `  *) if [ "$1" = seed ]; then if [ -f "${st}/seed.cut" ] && echo "$*" | grep -q handoff-cut; then cat "${st}/seed.cut"; exit 0; fi; if [ -f "${st}/seed.sleep" ]; then sleep "$(cat "${st}/seed.sleep")"; fi; if [ -f "${st}/seed.code" ]; then exit $(cat "${st}/seed.code"); fi; if [ -f "${st}/seed.fail" ]; then exit ${SEED_FAIL_CODE}; fi; if [ -f "${st}/seed.stderr" ]; then cat "${st}/seed.stderr" >&2; fi; cat "${st}/seed.txt"; else exit 2; fi ;;`,
+    `  *) if [ "$1" = seed ]; then if [ -f "${st}/seed.sleep" ]; then sleep "$(cat "${st}/seed.sleep")"; fi; if [ -f "${st}/seed.code" ]; then exit $(cat "${st}/seed.code"); fi; if [ -f "${st}/seed.fail" ]; then exit ${SEED_FAIL_CODE}; fi; if [ -f "${st}/seed.stderr" ]; then cat "${st}/seed.stderr" >&2; fi; cat "${st}/seed.txt"; else exit 2; fi ;;`,
     `esac`,
   ].join("\n"));
   const awt = write("awt", [

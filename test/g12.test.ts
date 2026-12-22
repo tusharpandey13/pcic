@@ -318,7 +318,7 @@ test("T76 the awt in-flight guard runs `awt list effects --json` with AWT_DIR se
   assert.ok(texts(ok).includes("/clear")); ok.r.cleanup();
 });
 
-test("T77 final ens shapes: show with instance ids, requests with traits and a --since cursor (never acts twice), seed cap 32768", async () => {
+test("T77 final ens shapes: show with instance ids, requests with traits and a --since cursor (never acts twice), seed cap 98304", async () => {
   const g = await g12rig();
   g.tools.set("show.json", SHOW({ config: { tokens: 1e9 }, instances: { last: `${LINEAGE}#2`, open: [`${LINEAGE}#2`] } }));
   g.tools.set("requests.json", [REQUEST(41, "respawn", { traits: "none" })]);
