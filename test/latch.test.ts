@@ -90,6 +90,9 @@ test("G12.P7L the latch itself is saved: a reload after checkpoint_ok and an abo
   await idleAgent(r, ID, { labels: labels(sf), ...used(210000) }); await r.run();
   assert.equal(cps(r), 1);
   const p2 = createPcic({ env: r.t.env, now: r.clock.now, timer: r.clock.timer, log: () => {} }); await p2.start(r.paseo);
-  assert.equal(p2.state(ID)!.recordsLatchAt !== null, true);
+  assert.equal(typeof p2.state(ID)!.recordsLatchAt, "number", "rebuilt from the saved state");
+  const before = cps(r); r.paseo.agents_.get(ID)!.snap.status = "idle"; r.clock.set(T0 + MIN);
+  await (p2.hooks as any)["agent.turn.after"]({ agent: agentPayload(ID), turnId: "t-x", outcome: { kind: "completed" } }, r.ctx);
+  await p2.idle(); assert.equal(cps(r), before, "the reloaded plugin sends no second records turn");
   p2.cleanup(); r.cleanup();
 });
