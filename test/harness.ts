@@ -108,6 +108,10 @@ export class FakePaseo implements PaseoLike {
   /** While true, waiting turns block until release(). `active` counts turns in flight. */
   /** r4: like Paseo 0.20.1 message-receipts: a message id already accepted for an agent is accepted again but not delivered (no timeline row, no turn). Off by default. */
   dedup = false; completedIds = new Set<string>();
+  /** r5: every send attempt with a message id, including the ones dedup drops (`sent` holds only the delivered ones), so "no id sent twice" can fail. */
+  attempted: { id: string; messageId: string }[] = [];
+  /** r5: faults for the next wide timeline reads (limit >= 1000, i.e. lineage seedPlace only), consumed one per read: throw, or a page with no entries array. */
+  refetchFaults: ("throw" | "malformed")[] = [];
   hold = false; active = 0; maxActive = 0; gates: (() => void)[] = []; sendTimes: number[] = []; onRefresh: (id: string) => void = () => {}; outcomeKind: "failed" | "canceled" = "failed";
   /** Real Paseo dispatches turn_started before it records the prompt: with lateEcho the user_message lands after turn.before. */
   lateEcho = false;
@@ -130,6 +134,7 @@ export class FakePaseo implements PaseoLike {
     const a = () => this.agents_.get(id) as FakeAgent;
     const record = async (text: string, opts?: Record<string, unknown>): Promise<boolean> => {
       if (this.sendThrows) throw new Error("send refused");
+      if (typeof opts?.messageId === "string") this.attempted.push({ id, messageId: opts.messageId });
       if (this.dedup && typeof opts?.messageId === "string") {
         const key = `${id}\u0000${opts.messageId}`;
         if (this.completedIds.has(key)) return true; // accepted, not delivered
@@ -162,7 +167,10 @@ export class FakePaseo implements PaseoLike {
       run: async (text, o) => { if (await record(text, o)) return { status: "idle", error: null, code: this.failCode }; return waiting(text); },
       waitForFinish: async () => (lastDup ? { status: "idle", error: null, code: this.failCode } : waiting(last)),
       archive: async () => { if (this.archiveThrows) throw new Error("archive"); this.archived.push(id); return { archivedAt: "x" }; },
-      timeline: { refetch: async () => ({ entries: a().page }) },
+      timeline: { refetch: async (o?: Record<string, unknown>) => {
+        if (typeof o?.limit === "number" && o.limit >= 1000 && this.refetchFaults.length) { const f = this.refetchFaults.shift(); if (f === "throw") throw new Error("refetch"); return { oops: true }; }
+        return { entries: a().page };
+      } },
     };
   }
 }

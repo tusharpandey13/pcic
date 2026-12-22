@@ -573,6 +573,79 @@ test("g12-R73 T114 r4 Q3: under Paseo's receipt dedup a wiped seed is re-sent un
   assert.equal(s.r.paseo.sent.length, sentN, "parked: nothing sent");
   s.r.cleanup();
 });
+// ---- r5 (critic G12.P7crit-r4, Q2): an unreadable timeline is not a wipe; a wipe needs a completed seed turn ---------------------------
+const seedSends = (s: S) => s.r.paseo.sent.filter((x) => x.text.startsWith(SEED.trimEnd()));
+const seedAttempts = (s: S) => s.r.paseo.attempted.filter((x) => /g12seed-/.test(x.messageId)).map((x) => x.messageId);
+test("g12-R73 T116 r5 Q2a: the timeline read throws once in deliver, and once in resend: exactly one seed is sent, no -w id, no wipe, no failure", async () => {
+  const s = await seatRig();
+  s.r.paseo.dedup = true; s.r.paseo.refetchFaults.push("throw"); // deliver's read
+  await s.r.turn(ID); await announce(s); await sweep(s);
+  assert.equal(seedSends(s).length, 1);
+  assert.ok(stateOf(s).seedPending, "unknown: seedPending kept");
+  assert.equal(stateOf(s).seedPending.wipes ?? 0, 0); assert.equal(ev(s).filter((e) => e === "g12_failed:seed_wiped").length, 0); assert.equal(stateOf(s).streak, 0);
+  assert.equal(readFileSync(s.alarms, "utf8").split("\n").filter((l) => l.includes("seed_unreadable")).length, 1, "one keyed alarm");
+  const n = texts(s).length;
+  s.r.paseo.refetchFaults.push("throw"); await sweep(s); // resend's read throws too: nothing sent
+  assert.equal(texts(s).length, n); assert.ok(stateOf(s).seedPending);
+  await sweep(s); // readable now: the seed is in the timeline, settled
+  assert.equal(texts(s).length, n); assert.equal(stateOf(s).seedPending, null);
+  assert.equal(seedSends(s).length, 1); assert.deepEqual(seedAttempts(s).filter((x) => /-w\d+$/.test(x)), []);
+  assert.equal(readFileSync(s.alarms, "utf8").split("\n").filter((l) => l.includes("seed_unreadable")).length, 1, "still one alarm");
+  s.r.cleanup();
+  const r = await seedRefused(); // nothing delivered yet; resend's own read throws first
+  r.r.paseo.dedup = true; r.r.paseo.refetchFaults.push("throw");
+  const b = texts(r).length; await sweep(r);
+  assert.equal(texts(r).length, b, "unreadable: no /clear, no seed");
+  await sweep(r);
+  assert.equal(seedSends(r).length, 1); assert.equal(stateOf(r).seedPending, null);
+  assert.deepEqual(seedAttempts(r).filter((x) => /-w\d+$/.test(x)), []);
+  r.r.cleanup();
+});
+test("g12-R73 T117 r5 Q2a: a malformed page (no entries array) leads to no re-send", async () => {
+  const s = await seatRig();
+  s.r.paseo.dedup = true; s.r.paseo.refetchFaults.push("malformed", "malformed");
+  await s.r.turn(ID); await announce(s); await sweep(s);
+  const n = texts(s).length; await sweep(s);
+  assert.equal(texts(s).length, n, "no re-send on a malformed page");
+  assert.equal(seedSends(s).length, 1); assert.ok(stateOf(s).seedPending); assert.equal(stateOf(s).seedPending.wipes ?? 0, 0);
+  await sweep(s); assert.equal(stateOf(s).seedPending, null); assert.equal(seedSends(s).length, 1);
+  s.r.cleanup();
+});
+test("g12-R73 T118 r5 Q2b: a seed whose turn did not complete (queued, not dispatched) is never a wipe and never gets a -w id", async () => {
+  const s = await seatRig();
+  s.r.paseo.dedup = true;
+  const ref = s.r.paseo.agents.ref;
+  s.r.paseo.agents.ref = (id: string) => { const h = ref(id); return { ...h, run: async (text: string, o?: Record<string, unknown>) => (o?.activeTurnBehavior === "queue" ? { status: "error", error: "not dispatched", code: "error" } : h.run(text, o)) }; };
+  await s.r.turn(ID); await announce(s); await sweep(s);
+  for (let i = 0; i < 3; i++) await sweep(s);
+  assert.equal(stateOf(s).seedPending?.wipes ?? 0, 0, "no wipe counted");
+  assert.equal(ev(s).filter((e) => e === "g12_failed:seed_wiped").length, 0);
+  assert.deepEqual(seedAttempts(s).filter((x) => /-w\d+$/.test(x)), [], "no fresh -w id");
+  s.r.cleanup();
+});
+test("g12-R73 T119 r5 Q2: a real wipe still re-sends exactly once, and no id is attempted twice", async () => {
+  const b = await seatRig();
+  b.r.paseo.dedup = true;
+  const ref = b.r.paseo.agents.ref; let release!: () => void; const gate = new Promise<void>((ok) => (release = ok)); let first = true;
+  b.r.paseo.agents.ref = (id: string) => { const h = ref(id); return { ...h, run: async (text: string, o?: Record<string, unknown>) => {
+    if (text === "/clear" && first) { first = false; await gate; return h.run(text, o); }
+    if (o?.activeTurnBehavior === "queue") { const r = h.run(text, o); release(); return r; }
+    return h.run(text, o);
+  } }; };
+  await b.r.turn(ID); await announce(b); await sweep(b); await sweep(b); await sweep(b);
+  assert.equal(seedSends(b).length, 2, "sent once, wiped, re-sent exactly once");
+  const att = b.r.paseo.attempted.map((x) => `${x.id}/${x.messageId}`);
+  assert.equal(new Set(att).size, att.length, "no message id attempted twice");
+  assert.equal(stateOf(b).seedPending, null); assert.equal(ev(b).filter((e) => e === "g12_failed:seed_wiped").length, 1);
+  b.r.cleanup();
+});
+test("g12-R73 T120 r5 Q3 nit i: a pending seed whose agent is in error raises one alarm", async () => {
+  const s = await seedRefused();
+  s.r.paseo.agents_.get(ID)!.snap.status = "error";
+  await sweep(s); await sweep(s);
+  assert.equal(readFileSync(s.alarms, "utf8").split("\n").filter((l) => l.includes("seed_agent_gone")).length, 1);
+  s.r.cleanup();
+});
 test("g12-R73 T115 r4 Q4a: the seed_stale_context alarm says no seed was delivered and no session change was recorded", async () => {
   const s = await seedRefused();
   await s.r.turn(ID, { text: "ZQX-PROMPT the owner talks to the old context" });

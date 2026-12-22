@@ -535,12 +535,15 @@ export function makeG12(d: G12Deps) {
       }
     } finally { try { rmSync(seedingFile(id), { force: true }); } catch {} }
   }
+  const TIMELINE_READ_MS = 30000;
+  /** r5: one alarm per instance when the timeline could not be read while checking the seed. */
+  const unreadable = (st: LineageState, nid: string) => alarm(st, `seed_unreadable:${nid}`, `pcic g12: the timeline of the agent could not be read while checking the seed of ${nid}; pcic sends nothing and retries on the next tick`);
   /** Sends the saved seed (queued behind `/clear` when `clearP` is given) and settles `seedPending` once its turn ran. Holds `busy` until then. */
   function deliver(a: AgentView, st: LineageState, text: string, nid: string, clearP: Promise<Outcome> | null, f: Fired | null): Promise<void> {
     const c = g();
     const mid = `${MSG_PREFIX}g12seed-${safeName(nid)}${wipeSuffix(st.seedPending?.wipes)}`;
     const seedP = d.sender.queueTurn ? d.sender.queueTurn(a.id, text, c.seed_turn_max_s, mid) : d.sender.say(a.id, text, mid).then((ok): Outcome => (ok ? { kind: "completed" } : { kind: "send_failed" }));
-    let place: "first" | "not_first" | "absent" = "first";
+    let place: "first" | "not_first" | "absent" | "unknown" = "first";
     return (async () => {
       try {
         if (clearP) {
@@ -562,14 +565,19 @@ export function makeG12(d: G12Deps) {
           row({ event_id: `${nid}:seed_send_failed:${st.seedPending?.tries ?? 0}`, kind: "seed_send_failed", lineage_id: st.lineage, instance_id: nid, agent_id: a.id, at: new Date(d.now()).toISOString() });
           if (st.seedPending) st.seedPending.tries++;
           failed(st, "seed_send_failed"); // seedPending stays: the next tick re-sends it, byte for byte, under the same message id
-        } else if ((place = await seedPlace(a.id, nid, mid, text)) !== "first") {
+        } else if ((place = await seedPlace(a.id, nid, mid, text)) === "unknown") {
+          // r5: the timeline could not be read. That is not a wipe: no count, no failed(), no send; seedPending stays and resend() reads again next tick.
+          unreadable(st, nid);
+        } else if (place !== "first") {
           // r3: the seed must be the first user message after the clear. Paseo 0.20.1 does not order two sends from one client
           // (websocket-server.js dispatches each without awaiting the one before), so the seed can land before /clear (and be wiped) or
           // behind another message. Keep seedPending: the next tick re-sends it when it is not in the cleared session.
           // r4: "absent" here means the seed turn ran and its text is not after the clear: it was wiped. Paseo 0.20.1 drops a re-sent
           // message id once its receipt is completed, so the re-send gets a fresh id (-w<k>); the wipe counts toward parking, and the
           // alarm key is per instance and wipe count (never per tick).
-          const wiped = place === "absent" && !!st.seedPending;
+          // r5: a wipe is counted only when the seed's own turn completed (its run result) and the readable timeline still lacks it after
+          // the clear: seen, then wiped. A seed that is merely queued or not yet dispatched never completed, so it never gets a fresh id.
+          const wiped = place === "absent" && out.kind === "completed" && !!st.seedPending;
           if (wiped && st.seedPending) st.seedPending.wipes = (st.seedPending.wipes ?? 0) + 1;
           const k = st.seedPending?.wipes ?? 0;
           row({ event_id: `${nid}:seed_alarm:not_first:${wiped ? "w" + k : place}`, kind: "seed_alarm", event: "seed_alarm", lineage_id: st.lineage, lineage: st.lineage, instance: nid, agent_id: a.id, line: "pcic: the seed is not the first user message after /clear", at: new Date(d.now()).toISOString() });
@@ -753,6 +761,8 @@ export function makeG12(d: G12Deps) {
     const h = paseo.agents.ref(a.id);
     try { await h.refresh(); } catch { return; }
     const s = h.current();
+    // r5 (Q3 nit i): a cleared seat whose agent errored or was archived would otherwise wait for its seed with no alarm
+    if (s && (s.archivedAt || s.status === "error")) alarm(st, `seed_agent_gone:${sp.nid}`, `pcic g12: ${sp.nid} still has no seed delivered and the agent is ${s.archivedAt ? "archived" : "in error"}; pcic cannot seed it`);
     if (!s || s.archivedAt || (s.status !== "idle" && s.status !== "closed") || s.activeTurn || a.turnStart !== null) return;
     let text: string | null = null;
     try { text = readFileSync(seedPath(st), "utf8"); } catch {}
@@ -764,7 +774,9 @@ export function makeG12(d: G12Deps) {
     // r2 D4: idempotent without relying on Paseo's message-id dedup (and the CLI path has no message id): a seed already in the
     // agent's timeline (by its message id or its exact text) was delivered; the mark is settled and nothing is sent again.
     const mid = `${MSG_PREFIX}g12seed-${safeName(sp.nid)}${wipeSuffix(sp.wipes)}`;
-    if ((await seedPlace(a.id, sp.nid, mid, text)) !== "absent") { st.seedPending = null; st.streak = 0; hist(a.id, "g12_seed_already_delivered", sp.nid); save(st); return; }
+    const place0 = await seedPlace(a.id, sp.nid, mid, text);
+    if (place0 === "unknown") { unreadable(st, sp.nid); return; } // r5: the timeline could not be read: send nothing, retry on the next tick
+    if (place0 !== "absent") { st.seedPending = null; st.streak = 0; hist(a.id, "g12_seed_already_delivered", sp.nid); save(st); return; }
     // r2 D3: seed only a context that was cleared. With no proof of a session change since the clear started (a crash before /clear
     // reached Paseo, or a /clear whose new session has no record yet), /clear is sent again first: clearing an already empty session is harmless.
     const rec = d.store.session(a.id);
@@ -800,11 +812,13 @@ export function makeG12(d: G12Deps) {
    * the seed is anywhere, else "absent". The read is bounded but wide (`g12.timeline_window`, 2000 entries), so a long seed turn
    * cannot push the seed out of it (the earlier tail of 100 could).
    */
-  async function seedPlace(agentId: string, nid: string, mid: string, text: string): Promise<"first" | "not_first" | "absent"> {
+  async function seedPlace(agentId: string, nid: string, mid: string, text: string): Promise<"first" | "not_first" | "absent" | "unknown"> {
+    // r5: "unknown" = the timeline could not be read (error, timeout, or a page with no entries array). It is never a wipe and never a send.
     let page: unknown = null;
-    try { page = await (d.paseo() as PaseoLike).agents.ref(agentId).timeline.refetch({ direction: "tail", limit: g().timeline_window }); } catch { return "absent"; }
+    const tk = timer(TIMELINE_READ_MS);
+    try { page = await Promise.race([(d.paseo() as PaseoLike).agents.ref(agentId).timeline.refetch({ direction: "tail", limit: g().timeline_window }), tk.promise.then(() => { throw new Error("timeline read timeout"); })]); } catch { return "unknown"; } finally { tk.cancel(); }
     const entries = (page as { entries?: unknown })?.entries;
-    if (!Array.isArray(entries)) return "absent";
+    if (!Array.isArray(entries)) return "unknown";
     const users = entries.map((e: any) => e?.item).filter((i: any) => i?.type === "user_message");
     const idOf = (i: any) => pcicMessageId(i) ?? (typeof i.messageId === "string" ? i.messageId : null);
     const seedBase = mid.replace(/-w\d+$/, ""); // r4: the seed of any wipe count (-w<k>) is this instance's seed
