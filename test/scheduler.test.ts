@@ -346,7 +346,7 @@ test("T3b pcic_compact_me: claude agents get the tool; it writes the request for
   assert.ok(!existsSync(f("someone_else")));
   const none = await tool.execute({}, cx(null));
   assert.equal(none.isError, true); assert.match(none.text, /^pcic_compact_me failed: no calling agent id/);
-  writeFileSync(join(r.t.home, "requests"), "x"); // the requests dir cannot be made: the failure is one clear line
+  mkdirSync(f("agt_other")); // the request file cannot be written (a directory is in its place): the failure is one clear line
   const bad = await tool.execute({}, cx("agt_other"));
   assert.equal(bad.isError, true); assert.match(bad.text, /^pcic_compact_me failed: could not write/); assert.ok(!bad.text.includes("\n"));
   r.cleanup();
