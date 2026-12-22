@@ -9,9 +9,10 @@ const root = join(import.meta.dirname, "..");
 const spec = readFileSync(join(root, "SPEC.md"), "utf8");
 const tests = readdirSync(join(root, "test")).filter((f) => f.endsWith(".test.ts") && f !== "traceability.test.ts").map((f) => readFileSync(join(root, "test", f), "utf8")).join("\n");
 const table = spec.slice(spec.indexOf("## Traceability"));
-const rows = [...table.matchAll(/^\| (R\d+) \| (.+) \|$/gm)].map((m) => ({ rule: m[1], ids: m[2].split(",").map((s) => s.trim()) }));
+// Rule ids: R1..R57, then the prefixed ids of the merged plans (cost-R58..cost-R65, g12-R58.., G12.P7 renumbering).
+const rows = [...table.matchAll(/^\| ((?:cost-|g12-)?R\d+) \| (.+) \|$/gm)].map((m) => ({ rule: m[1], ids: m[2].split(",").map((s) => s.trim()) }));
 
-const rules = [...spec.slice(0, spec.indexOf("## Traceability")).matchAll(/^- \*\*(R\d+)\*\*/gm)].map((m) => m[1]);
+const rules = [...spec.slice(0, spec.indexOf("## Traceability")).matchAll(/^- \*\*((?:cost-|g12-)?R\d+)\*\*/gm)].map((m) => m[1]);
 test("every rule in the Rules section has a traceability row, and R1..R43 are all there", () => {
   assert.deepEqual(rows.map((r) => r.rule), rules);
   for (let i = 1; i <= 43; i++) assert.ok(rules.includes(`R${i}`), `R${i}`);

@@ -11,13 +11,13 @@ export interface Config {
   seatHardTokens: number; clearHook: "shell" | "pcic";
   g12: { enabled?: boolean } & Record<string, unknown>;
 }
-/** R64: the records turn when the agent has a state file. Starts with the checkpoint marker so pcic recognises its own turn. */
+/** cost-R64: the records turn when the agent has a state file. Starts with the checkpoint marker so pcic recognises its own turn. */
 export const stateRecordsText = (file: string) => `[pcic checkpoint] Maintenance turn from the pcic tool, not a message from the owner. Your context will be compacted next. For this turn only: write your open items to ${file} now: who you are and your top goal; your agents and tasks with expected results; your watch, expect and schedule ids; promises and open owner questions; decisions since your last record with their paths. Start no other work. Then reply DONE. This is not a new task; its limits end with that reply.`;
-/** R65: the one short message after a compaction. */
+/** cost-R65: the one short message after a compaction. */
 export const nudgeText = (file: string) => `[agent] You were compacted. Re-read ${file} before anything else.`;
-/** R58: the first turn of a forced compaction. The records come first, so the summary can be thin. Starts with the checkpoint marker so pcic recognises its own turn. */
+/** cost-R58: the first turn of a forced compaction. The records come first, so the summary can be thin. Starts with the checkpoint marker so pcic recognises its own turn. */
 export const RECORDS_TEXT = `[pcic checkpoint] Maintenance turn from the pcic tool, not a message from the owner. Your context is large and will be compacted next. For this turn only: write any decision, promise or state that is not yet in your records (ledger, notes, result or state files) into them now, and start no other work. Then reply with exactly one line: records saved, or records failed: <reason>. This is not a new task; its limits end with that reply.`;
-/** G12 (R60, R61): the one quiet notice when a trigger fires. `{why}` and `{min}` are filled in. */
+/** G12 (g12-R60, g12-R61): the one quiet notice when a trigger fires. `{why}` and `{min}` are filled in. */
 export const G12_NOTICE = `[pcic g12] Maintenance notice from the pcic tool, not a message from the owner. {why} reached for this lineage. At your next task boundary (within {min} min): commit your work, record where you stand (awt state --now "..." --next "..."), then run awt ref --kind handoff --title handoff <commit sha or file path> as your last step. That ref is your request (or run pcic compact-me, the one request command): this session is then cleared and restarted from the brief, the ledger and your handoff. If you do nothing, it is cleared after {min} min with your uncommitted work saved to a wip ref.`;
 export const G12_TAG = "[pcic g12]";
 /** g12-R71: the seat variant of the notice. A seat has no wip fallback and no clear without its own handoff, so it is asked, not warned. `{why}` and `{hard}` are filled in. */

@@ -45,7 +45,7 @@ export const SCHEMA = {
   pauseMinutes: [60, int(1)], sweepSeconds: [30, int(1)], sendMode: ["auto", (v) => ["auto", "plugin", "cli"].includes(v)],
   paseoBin: ["paseo", (v) => str(v) && v.length > 0],
   coldChoice: ["ask", (v) => v === "ask" || v === "resume" || v === "checkpoint"], freshContextTokens: [20000, int(0)], markerSeconds: [600, int(0)],
-  // Size-triggered compaction of coordinators (R58..R63): soft line at a task boundary, hard line at the next turn end.
+  // Size-triggered compaction of coordinators (cost-R58..cost-R63): soft line at a task boundary, hard line at the next turn end.
   forceCompact: [true, bool], softTokens: [150000, int(1)], hardTokens: [200000, int(1)], boundarySeconds: [60, int(0)],
   forceCooldownTurns: [20, int(0)], forceCooldownMinutes: [30, int(0)], keepList: [KEEP_LIST, str],
   compactionsLog: ["/var/lib/paseo/.paseo/plugin-data/sentinel/shared/compactions.log", str],
@@ -54,7 +54,7 @@ export const SCHEMA = {
   clearHook: ["shell", (v) => v === "shell" || v === "pcic"], // g12-R75: "pcic" installs the SessionStart clear entry that stays quiet while a seed is being sent
   // $/M tokens per model family, from the Anthropic pricing page (18-Nov-2026). Matched by regex on the model id, first hit wins.
   prices: [null, (v) => v === null || (typeof v === "object" && !Array.isArray(v))],
-  // G12 (R58..R66): clear-and-respawn. One flag, `g12.enabled`, default false: with it off nothing below runs. Other keys are optional.
+  // G12 (g12-R58..g12-R66): clear-and-respawn. One flag, `g12.enabled`, default false: with it off nothing below runs. Other keys are optional.
   g12: [{ enabled: false }, (v) => !!v && typeof v === "object" && !Array.isArray(v) && (v.enabled === undefined || typeof v.enabled === "boolean")],
 };
 /** Family prices: [regex source, {input, write5m, write1h, read, output}]. Haiku 5.5 is the tier for prompts up to 100K. */

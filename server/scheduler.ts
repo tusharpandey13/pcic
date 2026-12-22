@@ -17,10 +17,10 @@ export interface Job { id: string; anchor: number; sent: number; ownSeen: number
 export interface Agent {
   id: string; cwd: string; parent: string | null; labels: Record<string, string>; state: State; result?: string;
   anchor: number; due: number; deadline: number; ttlObs: number | null; turnStart: number | null; ownActive: boolean; job: Job | null;
-  /** Context size and background-work count seen by the last check(), the trigger of the running compaction, and the forced-compaction bookkeeping (R58..R63). */
+  /** Context size and background-work count seen by the last check(), the trigger of the running compaction, and the forced-compaction bookkeeping (cost-R58..cost-R63). */
   tokens: number | null; bg: number; trigger: Trigger; lastTokens: number | null; force: { level: "soft" | "hard"; since: number } | null;
   turnsSince: number; lastForceAt: number; afterWatch: boolean; coolNoted: boolean;
-  /** R64, R65: of the running or last compaction: a state file was known, the records check result, the nudge text sent. */
+  /** cost-R64, cost-R65: of the running or last compaction: a state file was known, the records check result, the nudge text sent. */
   sf: boolean; records: "ok" | "stale" | null; nudged: string | null;
   /** g12-R68: the start of the foreign turn that just ended, kept for G12 after `turnStart` is nulled. */
   g12TurnStart: number | null;
@@ -33,13 +33,13 @@ export type Trigger = "soft" | "hard" | "idle" | "manual";
 type Kind = "idle" | "soft" | "hard" | "planned";
 const COORD_ROLES = new Set(["lead", "backend", "observer"]);
 const roleOf = (l: Record<string, string> | undefined) => Object.entries(l ?? {}).filter(([k]) => k === "role" || k.endsWith(".role")).map(([, v]) => v);
-/** R58: a coordinator by its labels: any `*.role` label whose value is lead, backend or observer. */
+/** cost-R58: a coordinator by its labels: any `*.role` label whose value is lead, backend or observer. */
 export const coordRole = (l: Record<string, string> | undefined) => roleOf(l).some((v) => COORD_ROLES.has(v));
-/** R58: a worker by its labels: role worker, or an `ens.task` label without a coordinator role. */
+/** cost-R58: a worker by its labels: role worker, or an `ens.task` label without a coordinator role. */
 export const workerLabels = (l: Record<string, string> | undefined) => !coordRole(l) && (roleOf(l).includes("worker") || (l !== undefined && "ens.task" in l));
 export interface Deps {
   env: NodeJS.ProcessEnv; now?: () => number; timer?: Timer; log?: (m: string) => void; cliTimeoutMs?: number;
-  /** G12 (R62): the awt in-flight-effect query; the default stub answers "unknown", which blocks every clear. */
+  /** G12 (g12-R62): the awt in-flight-effect query; the default stub answers "unknown", which blocks every clear. */
   effects?: Effects;
 }
 const PARENT_LABEL = "paseo.parent-agent-id";
@@ -101,14 +101,14 @@ export function createPcic(deps: Deps) {
   const absorb = (a: Agent, s: Snap | null) => { if (s?.labels) a.labels = s.labels; if (s?.cwd) a.cwd = s.cwd; };
 
   const hasChildren = (id: string) => [...agents.values()].some((x) => x.parent === id || x.labels[PARENT_LABEL] === id);
-  /** R58: a coordinator by role label, or (no role and no task label) by having children. */
+  /** cost-R58: a coordinator by role label, or (no role and no task label) by having children. */
   const coordinator = (a: Agent) => coordRole(a.labels) || (roleOf(a.labels).length === 0 && !workerLabels(a.labels) && hasChildren(a.id));
-  /** R64: the agent's state file: the label `pcic.state-file` wins; else the config template, for coordinators only. Null when none is known. */
+  /** cost-R64: the agent's state file: the label `pcic.state-file` wins; else the config template, for coordinators only. Null when none is known. */
   const stateFileOf = (a: Agent): string | null => {
     const tpl = a.labels["pcic.state-file"] || (cfg.stateFile && coordinator(a) ? cfg.stateFile : "");
     return tpl ? tpl.split("{agentId}").join(a.id).split("{agentShort}").join(a.id.slice(0, 8)) : null;
   };
-  /** R63: one JSON line per compaction for the observer. A failure to write is never fatal. */
+  /** cost-R63: one JSON line per compaction for the observer. A failure to write is never fatal. */
   const writeCompactionLog = (rec: Record<string, unknown>) => {
     try { appendFileSync(env.PCIC_COMPACTIONS_LOG || cfg.compactionsLog,JSON.stringify({ ts: new Date(now()).toISOString(), ...rec }) + "\n"); } catch (e) { log(`pcic: compactions log write failed (${(e as NodeJS.ErrnoException)?.code ?? "error"})`); }
   };
@@ -138,11 +138,11 @@ export function createPcic(deps: Deps) {
     if (optedOut(a)) return a.labels.pcic === "off" ? "opted_out" : "excluded";
     if (s.internal || s.background) return "excluded";
     const seat = g12.seat(a); // g12-R67: an enrolled seat is always handled: no path leaves it unbounded
-    if (!seat && workerLabels(a.labels)) return "worker"; // R58: workers are short-lived
-    if (!seat && (a.parent || s.labels?.[PARENT_LABEL]) && !cfg.includeSubagents && !coordRole(a.labels)) return "subagent"; // R58: a coordinator has a parent too
+    if (!seat && workerLabels(a.labels)) return "worker"; // cost-R58: workers are short-lived
+    if (!seat && (a.parent || s.labels?.[PARENT_LABEL]) && !cfg.includeSubagents && !coordRole(a.labels)) return "subagent"; // cost-R58: a coordinator has a parent too
     if ((s.status !== "idle" && s.status !== "closed") || s.activeTurn || (s.pendingPermissions?.length ?? 0) > 0) return "not_idle";
     const bg = num(s.backgroundWork?.count) ?? 0; a.bg = bg;
-    // R59: background jobs are not part of the context and their notices arrive after a compaction; only the soft line waits for them.
+    // cost-R59: background jobs are not part of the context and their notices arrive after a compaction; only the soft line waits for them.
     if (bg > 0 && (kind === "soft" || !coordinator(a))) return "background_work";
     if (a.job?.foreign || g12.busy(a.id)) return "not_idle";
     const used = num(s.lastUsage?.contextWindowUsedTokens);
@@ -250,7 +250,7 @@ export function createPcic(deps: Deps) {
     async "agent.archive.after"({ agent }: any) { const a = agents.get(agent?.id); if (a) g12.archived(a); agents.delete(agent?.id); },
   };
 
-  // ---- forced compaction (R58..R63) -----------------------------------------------------------
+  // ---- forced compaction (cost-R58..cost-R63) -----------------------------------------------------------
   const newJob = (a: Agent) => (anchor: number) => (a.job = { id: randomUUID(), anchor, sent: 0, ownSeen: 0, foreign: false, startedAt: now(), lastSendAt: 0, ownOutcome: null });
   /** After a foreign turn: log the size after a compaction, spot a manual one, and decide whether the size calls for a forced compaction. */
   async function afterTurn(a: Agent) {
@@ -284,7 +284,7 @@ export function createPcic(deps: Deps) {
   async function tryForce(a: Agent): Promise<void> {
     const f = a.force;
     if (!f || closed || !["idle_wait", "skipped", "done"].includes(a.state)) return;
-    if (f.level === "soft" && now() - f.since < cfg.boundarySeconds * 1000) return; // R60: a task boundary is a quiet stretch with no new turn
+    if (f.level === "soft" && now() - f.since < cfg.boundarySeconds * 1000) return; // cost-R60: a task boundary is a quiet stretch with no new turn
     if (inflight.size >= cfg.maxConcurrent) return;
     const why = await check(a, true, f.level);
     if (!a.force || !["idle_wait", "skipped", "done"].includes(a.state)) return;
@@ -305,7 +305,7 @@ export function createPcic(deps: Deps) {
     inflight.add(p);
     return p;
   }
-  /** R62: compacts every idle coordinator over the floor now (a planned restart is coming). Returns what happened to each. */
+  /** cost-R62: compacts every idle coordinator over the floor now (a planned restart is coming). Returns what happened to each. */
   async function compactCoordinators(): Promise<{ compacted: string[]; skipped: { id: string; reason: string }[] }> {
     const out = { compacted: [] as string[], skipped: [] as { id: string; reason: string }[] };
     reloadConfig();
@@ -321,7 +321,7 @@ export function createPcic(deps: Deps) {
     for (let i = 0; i < list.length; i += cfg.maxConcurrent) await Promise.all(list.slice(i, i + cfg.maxConcurrent).map(one));
     return out;
   }
-  /** R62: the CLI leaves requests/compact-coordinators.<id>.json; the sweep takes one, runs it in the background and writes <name>.done.json. */
+  /** cost-R62: the CLI leaves requests/compact-coordinators.<id>.json; the sweep takes one, runs it in the background and writes <name>.done.json. */
   function takeRequests() {
     const dir = join(home, "requests");
     let names: string[] = [];
@@ -366,7 +366,7 @@ export function createPcic(deps: Deps) {
         }
       }
       await dequeue();
-      await g12.tick([...agents.values()].filter((a) => a.state !== "untracked")); // R63, R64
+      await g12.tick([...agents.values()].filter((a) => a.state !== "untracked")); // g12-R63, g12-R64
     } catch { log("pcic: sweep failed"); } finally { sweeping = false; }
   }
 
@@ -395,7 +395,7 @@ export function createPcic(deps: Deps) {
     /** R47: the RPC. `p` is the client the RPC handler received; with it the plugin can work after a daemon restart without waiting for a hook event. */
     choose: async (input: { cardId: string; choice: CardChoice; always?: boolean }, p?: PaseoLike) => { if (p && !closed) await startIfNeeded(p); reloadConfig(); return cards.choose(input); },
     autoScan: () => cards.autoScan(),
-    /** R62: the RPC and the test entry. `p` is the client the RPC handler received. */
+    /** cost-R62: the RPC and the test entry. `p` is the client the RPC handler received. */
     compactCoordinators: async (p?: PaseoLike) => { if (p && !closed) await startIfNeeded(p); await startP; return compactCoordinators(); },
     /** R48: watch cards/ so an auto card is acted on within moments. Returns the closer. A failed watch is not fatal: the sweep scans too. */
     watchCards: (): (() => void) => {

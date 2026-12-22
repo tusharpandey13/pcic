@@ -1,7 +1,7 @@
-// R58..R63: coordinators are compacted by role (L3), by size at a turn end (L1), and on request before a planned restart (L2).
-// R58 role rule and worker skip: the "L3 a backend" and "L3 a worker" tests. R59 background work: "L3 background work" and "L1 background work holds".
-// R60 soft and hard lines: "L1 soft line", "L1 hard line", "L1 below the soft line", "L1 guards", "L1 a new turn". R61 records first, keep list, cooldown: "L1 soft line", "L1 cooldown", "L1 config defaults".
-// R62 compact-coordinators: the two "L2" tests. R63 compactions.log: "L1 compactions.log", "L3 the idle compaction is logged", "L1 an unwritable".
+// cost-R58..cost-R63: coordinators are compacted by role (L3), by size at a turn end (L1), and on request before a planned restart (L2).
+// cost-R58 role rule and worker skip: the "L3 a backend" and "L3 a worker" tests. cost-R59 background work: "L3 background work" and "L1 background work holds".
+// cost-R60 soft and hard lines: "L1 soft line", "L1 hard line", "L1 below the soft line", "L1 guards", "L1 a new turn". cost-R61 records first, keep list, cooldown: "L1 soft line", "L1 cooldown", "L1 config defaults".
+// cost-R62 compact-coordinators: the two "L2" tests. cost-R63 compactions.log: "L1 compactions.log", "L3 the idle compaction is logged", "L1 an unwritable".
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { existsSync, mkdirSync, readFileSync, writeFileSync, readdirSync } from "node:fs";

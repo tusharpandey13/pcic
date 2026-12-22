@@ -33,7 +33,7 @@ export const chooseRpc = defineRpc({
   output: z.object({ status: z.enum(STATUSES), detail: z.string().optional() }),
 });
 
-/** R62: compact every idle coordinator over the floor now; for a planned restart. */
+/** cost-R62: compact every idle coordinator over the floor now; for a planned restart. */
 export const compactCoordinatorsRpc = defineRpc({
   name: "pcic.compact-coordinators",
   input: z.object({}),

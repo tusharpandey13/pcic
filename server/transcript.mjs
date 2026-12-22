@@ -58,7 +58,7 @@ export function scan(lines) {
 export const readTail = async (path) => scan(await tailLines(path));
 
 /**
- * G12 (SPEC R58): token use of the non-sidechain assistant entries newer than `sinceMs`, for the per-turn sums of the end event.
+ * G12 (SPEC g12-R58): token use of the non-sidechain assistant entries newer than `sinceMs`, for the per-turn sums of the end event.
  * Claude Code writes one entry per content block, each carrying the same message's usage, so entries are counted once per
  * `message.id` (the newest entry of a message wins; an entry without an id counts on its own).
  * Returns {input, output, cache_read, cache_write, write1h, newest, model, entries}; `newest` is the newest counted time (the next cursor).

@@ -1,4 +1,4 @@
-// G12 clear-and-respawn (SPEC R58..R66), offline: fake Paseo and clock from the harness, a fake `ens` and `awt` on disk
+// G12 clear-and-respawn (SPEC g12-R58..g12-R66), offline: fake Paseo and clock from the harness, a fake `ens` and `awt` on disk
 // (test/fixtures/ens-g12.ts), a real git repo in a temp dir for the wip path. Nothing here spends tokens or touches a live daemon.
 import { test } from "node:test";
 import assert from "node:assert/strict";
@@ -35,7 +35,7 @@ const handoff = (g: G, target: string) => g.tools.set("refs.json", [{ ts: new Da
 const sha = (s: string) => createHash("sha256").update(s).digest("hex");
 const sweep = async (g: G) => { await g.r.sweep(); await g.r.run(); };
 
-// ---- R58 -------------------------------------------------------------------------------------------------
+// ---- g12-R58 -------------------------------------------------------------------------------------------------
 test("T60 the transcript reader reads output_tokens; usageSince sums once per message id after the cursor, skipping sidechains", () => {
   const at = (s: number) => new Date(Date.parse("2026-12-19T03:00:00Z") + s * 1000).toISOString();
   const e = (s: number, id: string | null, u: Record<string, unknown>, extra: Record<string, unknown> = {}) => JSON.stringify({ type: "assistant", timestamp: at(s), ...extra, message: { ...(id ? { id } : {}), model: "claude-opus-5-5", usage: u } });
@@ -67,7 +67,7 @@ test("T61 per-turn sums: each turn end adds the new entries' tokens (output incl
   g.r.cleanup();
 });
 
-// ---- R59 -------------------------------------------------------------------------------------------------
+// ---- g12-R59 -------------------------------------------------------------------------------------------------
 test("T62 flag off (default, or pcic enabled:false): no ens/awt call, no lineage file, nothing sent, even past every trigger", async () => {
   for (const cfg of [{ g12: undefined }, { enabled: false }]) {
     const g = await g12rig({ g12: { tokens: 1, turns: 1 } });
@@ -94,7 +94,7 @@ test("T63 ids: the ens/lineage label names the lineage (#0 written lazily), else
   g.r.cleanup();
 });
 
-// ---- R60 -------------------------------------------------------------------------------------------------
+// ---- g12-R60 -------------------------------------------------------------------------------------------------
 test("T64 tokens trigger: ens polled once per turn end; one quiet notice with a pcic- message id; no second notice", async () => {
   const g = await g12rig({ g12: { tokens: 100000 } });
   await g.r.turn(ID);
@@ -146,7 +146,7 @@ test("T67 ens unavailable: nothing fires and the refusal is logged once; pcic co
   g.r.cleanup();
 });
 
-// ---- the end-to-end path (R61, R63, R64, R66) ----------------------------------------------------------------
+// ---- the end-to-end path (g12-R61, g12-R63, g12-R64, g12-R66) ----------------------------------------------------------------
 test("T68 e2e: trigger -> notice -> self handoff -> end and start rows and seeding signal before /clear -> /clear -> seed in one quiet message", async () => {
   const g = await g12rig({ g12: { tokens: 100000 } });
   let atClear: { rows: string[]; seeding: string | null } | null = null;
@@ -200,7 +200,7 @@ test("T69 forced path: no handoff by window expiry -> wip ref from git stash cre
   g.r.cleanup();
 });
 
-// ---- R62 guards -------------------------------------------------------------------------------------------
+// ---- g12-R62 guards -------------------------------------------------------------------------------------------
 test("T70 guard refusals: pending permission inside the window, background work, a running turn, the effect stub (unknown blocks; alarm after 2 x defer)", async () => {
   const perm = await g12rig({ g12: { tokens: 100000 }, snap: { pendingPermissions: [{ tool: "Bash" }] } });
   await perm.r.turn(ID); handoff(perm, "abc"); await perm.r.turn(ID); await sweep(perm);
@@ -242,7 +242,7 @@ test("T71 at window expiry a pending permission is cancelled (never answered) on
   yes.r.cleanup();
 });
 
-// ---- R63, R65 ---------------------------------------------------------------------------------------------
+// ---- g12-R63, g12-R65 ---------------------------------------------------------------------------------------------
 test("T72 seed failure = no clear (and no rows); retried after 5 min; three in a row park the lineage with one row and one alarm", async () => {
   const g = await g12rig();
   g.tools.set("seed.fail", "1");
@@ -259,7 +259,7 @@ test("T72 seed failure = no clear (and no rows); retried after 5 min; three in a
   g.r.cleanup();
 });
 
-// ---- R64 ------------------------------------------------------------------------------------------------
+// ---- g12-R64 ------------------------------------------------------------------------------------------------
 test("T73 a lost instance (status error, or a session change pcic did not make) gets its end row when the sweep sees it; a kill ends as killed and archives", async () => {
   const g = await g12rig();
   await g.r.turn(ID);

@@ -15,7 +15,7 @@ export interface JobCtx {
   finish: (a: Agent, state: "done" | "skipped", result: string, ev: Ev) => void;
   handle: (id: string) => Handle;
   newJob: (anchor: number) => Job;
-  /** R64: the agent's state file, or null when none is known (the job then behaves as before). */
+  /** cost-R64: the agent's state file, or null when none is known (the job then behaves as before). */
   stateFile?: string | null;
   /** g12-R70: a checkpoint turn for this compaction was already sent (the seat's G12 idle turn); send no second one. */
   recordsDone?: boolean;
@@ -65,7 +65,7 @@ async function recordsStep(c: JobCtx, job: Job, text: string, sf: string | null,
   }
   return { records: "stale" };
 }
-/** R65: one short turn after the compaction that points the agent at its state file. Never fails the job. */
+/** cost-R65: one short turn after the compaction that points the agent at its state file. Never fails the job. */
 async function nudge(c: JobCtx, job: Job, sf: string | null): Promise<void> {
   if (!sf || job.foreign) return;
   c.a.nudged = nudgeText(sf);
@@ -86,7 +86,7 @@ export async function runJob(c: JobCtx): Promise<void> {
   try {
     if (c.recordsDone) { // g12-R70: the seat's G12 idle turn already was this compaction's one checkpoint turn
       store.hist({ agent: a.id, event: "checkpoint_skipped", reason: "g12_idle_turn" });
-    } else if (sf) { // R64: a known state file replaces the awt checkpoint with the checked records turn
+    } else if (sf) { // cost-R64: a known state file replaces the awt checkpoint with the checked records turn
       const r = await recordsStep(c, job, stateRecordsText(sf), sf, t0);
       if ("fail" in r) return done(r.fail[0], r.fail[1]);
       a.records = r.records;
@@ -129,7 +129,7 @@ export async function runJob(c: JobCtx): Promise<void> {
   } finally { try { store.removeJob(a.id); } catch {} }
 }
 
-/** R58, R64, R65: a forced compaction. The records turn first (checked through the state file when there is one), then `/compact` with the keep list, then the nudge. Never retried. */
+/** cost-R58, cost-R64, cost-R65: a forced compaction. The records turn first (checked through the state file when there is one), then `/compact` with the keep list, then the nudge. Never retried. */
 export async function runForced(c: JobCtx & { keepList: string; recordsText: string }): Promise<void> {
   const { a, store, sender, now, finish } = c;
   const cfg = c.cfg(), anchor = a.anchor, job = c.newJob(anchor), t0 = now();

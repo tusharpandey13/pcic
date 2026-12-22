@@ -142,7 +142,7 @@ function configCmd(args, env = process.env) {
   console.log(`${key} = ${JSON.stringify(value)}`);
 }
 
-/** R62: `compact-coordinators [--wait SECS]` asks the running plugin to compact every idle coordinator over the floor (before a planned Paseo restart). It leaves a request file; the plugin's next sweep takes it. */
+/** cost-R62: `compact-coordinators [--wait SECS]` asks the running plugin to compact every idle coordinator over the floor (before a planned Paseo restart). It leaves a request file; the plugin's next sweep takes it. */
 async function compactCoordinatorsCmd(args, env = process.env) {
   const wi = args.indexOf("--wait");
   const waitS = wi >= 0 ? Number(args[wi + 1]) : 0;
@@ -174,7 +174,7 @@ else if (cmd === "compact-coordinators") await compactCoordinatorsCmd(args);
 else if (cmd === "compact-me") compactMe();
 else { console.error("usage: pcic install [--uninstall] | doctor | config <key> [value] | compact-coordinators [--wait SECS] | hook <event> | compact-me"); process.exit(2); }
 
-/** G12 R60: the agent asks for its own clear-and-respawn. Read by the plugin at the agent's next turn end; only for a Paseo agent. */
+/** G12 g12-R60: the agent asks for its own clear-and-respawn. Read by the plugin at the agent's next turn end; only for a Paseo agent. */
 function compactMe(env = process.env) {
   if (!env.PASEO_AGENT_ID) fail("not inside a Paseo agent (PASEO_AGENT_ID is unset)", "run it from the agent's own shell");
   const f = join(pcicHome(env), "requests", `${safeName(env.PASEO_AGENT_ID)}.json`);
