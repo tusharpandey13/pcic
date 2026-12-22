@@ -51,6 +51,8 @@ export interface Fired {
   winFrom?: number;
   /** g12-R69 guard 1: the turn count when the request was read; a later foreign turn means a message after the safe point. */
   turnSeq?: number;
+  /** g12-R69 guard 1: the scheduler's count of foreign turn starts when the request was read (it also sees turns that start while a clear is claimed). */
+  foreignSeq?: number;
   /** g12-R70: the idle checkpoint turn is in flight; no tick acts on this request meanwhile. */
   pending?: boolean;
 }
@@ -114,7 +116,11 @@ export function composeAppended(resume: string, derived: string[], cap: number):
   };
   let out = render();
   for (const k of ["rest", "derived", "open"] as const) {
-    while (Buffer.byteLength(out) > cap && keep[k].length) { keep[k].pop(); cut++; out = render(); }
+    while (Buffer.byteLength(out) > cap && keep[k].length) {
+      let excess = Buffer.byteLength(out) - cap; // drop lines worth the excess at once, then measure again
+      while (excess > 0 && keep[k].length) { excess -= Buffer.byteLength(keep[k].pop() as string) + 1; cut++; }
+      out = render();
+    }
   }
   return Buffer.byteLength(out) > cap ? Buffer.from(out).subarray(0, cap).toString("utf8") : out;
 }
@@ -132,9 +138,11 @@ export interface G12Deps {
   markOwn?: (agentId: string) => void;
   /** g12-R70: the seat's idle turn ran and G12 refused: the cost idle job for this anchor sends no second checkpoint turn. */
   idleRefused?: (agentId: string, anchor: number) => void;
+  /** G12 cleared (or compacted) the agent: the cost size log names the drop `g12`, not `manual`. */
+  cleared?: (agentId: string) => void;
 }
 interface Run { code: number; out: string }
-interface AgentView { id: string; cwd: string; labels: Record<string, string>; job: unknown; state: string; turnStart: number | null; anchor?: number; g12TurnStart?: number | null }
+interface AgentView { id: string; cwd: string; labels: Record<string, string>; job: unknown; state: string; turnStart: number | null; anchor?: number; g12TurnStart?: number | null; foreignSeq?: number }
 interface SeatFacts { ens: any; notes: any[]; children: { id: string; title: string }[]; prevAgent: string | null }
 
 /** The form ens accepts for a lineage id: task/run (e.g. G12.T3/r1). Anything else is tracked locally but never written to lineage.jsonl. */
@@ -331,7 +339,7 @@ export function makeG12(d: G12Deps) {
       st.selfAt = reqAt;
       if (!st.fired) st.fired = { reason: "request", by: "self", at: t, deadline: t, notified: true };
       // g12-R68: for a seat the handoff ref counts from the start of this turn (kept apart from the scheduler's turnStart, which is nulled)
-      if (seat) Object.assign(st.fired, { winFrom: a.g12TurnStart ?? st.lastEnd ?? reqAt, turnSeq: st.turns });
+      if (seat) Object.assign(st.fired, { winFrom: a.g12TurnStart ?? st.lastEnd ?? reqAt, turnSeq: st.turns, foreignSeq: a.foreignSeq });
     }
     if (!st.fired && !show.paused) {
       // g12-R71: a seat is a standing run: only its token line fires; the wall and turn limits are for task runs
@@ -560,17 +568,23 @@ export function makeG12(d: G12Deps) {
     const h = paseo.agents.ref(a.id);
     const kill = f.reason === "killed";
     const seat = isSeat(a.labels);
-    const gd = await guards(a, st, h, expired, kill);
-    if (gd.why) {
-      refuse(st, gd.why);
-      if (gd.why.startsWith("effect_") && d.now() >= f.at + 2 * g().defer_minutes * 60e3) alarm(st, "effect", `pcic g12: lineage ${st.lineage} cannot clear: an awt effect is in flight or unknown (${gd.why}) for 2 x defer_minutes`);
-      if (seat && !kill && f.by === "self") dropRequest(st, gd.why); // a seat's request is never carried to a later sweep
-      return;
-    }
-    if (!lock(st)) { refuse(st, "locked"); return; }
+    // The claim comes before the guards' awaits: while it is held the cost path's check() answers not_idle, so no forced or planned
+    // job can start in the gap; a job that started before it is seen by the re-check after the last await.
     busy.add(a.id);
     let handed = false; // true once deliver() owns busy and the lock
+    let locked = false;
     try {
+      let gd = await guards(a, st, h, expired, kill);
+      if (!gd.why && (a.job || a.state === "checkpoint" || a.state === "compact" || a.state === "queued")) gd = { ...gd, why: "pcic_job" };
+      if (!gd.why && seat && !kill && messageAfter(a, st, f)) { refuse(st, "message_after_safe_point"); dropRequest(st, "message_after_safe_point", SEAT_DROP_LINE); return; } // a turn during the guards
+      if (gd.why) {
+        refuse(st, gd.why);
+        if (gd.why.startsWith("effect_") && d.now() >= f.at + 2 * g().defer_minutes * 60e3) alarm(st, "effect", `pcic g12: lineage ${st.lineage} cannot clear: an awt effect is in flight or unknown (${gd.why}) for 2 x defer_minutes`);
+        if (seat && !kill && f.by === "self") dropRequest(st, gd.why); // a seat's request is never carried to a later sweep
+        return;
+      }
+      if (!lock(st)) { refuse(st, "locked"); return; }
+      locked = true;
       const c = g();
       const rec = d.store.session(a.id);
       let ref = handoff, how: "self" | "wip" = handoff ? "self" : "wip";
@@ -619,6 +633,7 @@ export function makeG12(d: G12Deps) {
         st.seedPending = { nid, sha: sha256(message), at: d.now(), tries: 0 };
       }
       save(st);
+      d.cleared?.(a.id); // before the send: the turn ends of /clear and the seed see the size drop as G12's, not as a manual /compact
       if (c.action !== "respawn") {
         const out = await d.sender.compact(a.id, c.clear_timeout_s, `${MSG_PREFIX}g12compact-${safeName(nid)}`);
         if (out.kind !== "completed") {
@@ -632,7 +647,7 @@ export function makeG12(d: G12Deps) {
       const clearP = d.sender.turn(a.id, "/clear", c.clear_timeout_s, `${MSG_PREFIX}g12clear-${safeName(nid)}`);
       handed = true;
       track(deliver(a, st, message, nid, clearP, f));
-    } finally { if (!handed) { save(st); unlock(st); busy.delete(a.id); } }
+    } finally { if (!handed) { save(st); if (locked) unlock(st); busy.delete(a.id); } }
   }
 
   /** g12-R69 guard 1, g12-R68: a seat's request that cannot be acted on now is dropped (never carried across), with one quiet line when given. */
@@ -643,12 +658,16 @@ export function makeG12(d: G12Deps) {
     if (line) void d.sender.say(agentId, line, `${MSG_PREFIX}g12drop-${safeName(instanceId(st.lineage, st.n))}-${d.now()}`).catch(() => false);
   }
 
+  /** g12-R69 guard 1: a user or agent message reached the agent after its safe point (a later turn ended, started, or is running). */
+  const messageAfter = (a: AgentView, st: LineageState, f: Fired) =>
+    (f.turnSeq !== undefined && st.turns > f.turnSeq) || a.turnStart !== null || (f.foreignSeq !== undefined && a.foreignSeq !== undefined && a.foreignSeq !== f.foreignSeq);
+
   /** g12-R68, g12-R69: a seat's request: the handoff ref from the request's turn, no message after it, then the clear. */
   async function seatAct(a: AgentView, st: LineageState, f: Fired): Promise<void> {
     if (f.reason === "killed") return clear(a, st, f, null, true);
     const asked = f.turnSeq !== undefined && st.selfAt !== null && st.selfAt >= (f.winFrom ?? f.at) - 1;
     if (!asked) { if (d.now() >= f.deadline) refuse(st, "waiting_for_announcement"); return; } // a seat is asked, never cleared without its own announcement
-    if (st.turns > (f.turnSeq as number) || a.turnStart !== null) { dropRequest(st, "message_after_safe_point", SEAT_DROP_LINE); return; }
+    if (messageAfter(a, st, f)) { dropRequest(st, "message_after_safe_point", SEAT_DROP_LINE); return; }
     const awtDir = d.store.session(a.id)?.awtDir ?? null;
     const target = await handoffSince(awtDir, f.winFrom ?? f.at);
     const home = g().awt_home || awtDir || "";
@@ -759,13 +778,14 @@ export function makeG12(d: G12Deps) {
       if (a.anchor === undefined || st.idleAnchor === a.anchor || st.fired) return; // once per idle period; an open request waits for its own path
       st.idleAnchor = a.anchor;
       const h = (d.paseo() as PaseoLike).agents.ref(a.id);
-      const gd = await guards(a, st, h, false, false);
-      if (gd.why) { refuse(st, `idle:${gd.why}`); save(st); return; }
+      idling.add(a.id); // the claim before the guards' awaits (see clear()); released on every refusal
+      let gd = await guards(a, st, h, false, false);
+      if (!gd.why && (a.job || a.state !== "idle_wait")) gd = { ...gd, why: "pcic_job" };
+      if (gd.why) { idling.delete(a.id); refuse(st, `idle:${gd.why}`); save(st); return; }
       const t = d.now();
-      st.fired = { reason: "idle", by: "self", at: t, deadline: t, notified: true, pending: true, winFrom: t, turnSeq: st.turns };
+      st.fired = { reason: "idle", by: "self", at: t, deadline: t, notified: true, pending: true, winFrom: t, turnSeq: st.turns, foreignSeq: a.foreignSeq };
       save(st);
       verdict = "taken";
-      idling.add(a.id);
       d.markOwn?.(a.id);
       const anchor = a.anchor;
       const mid = `${MSG_PREFIX}g12idle-${safeName(instanceId(st.lineage, st.n))}-${t}`;

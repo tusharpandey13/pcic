@@ -11,13 +11,19 @@ const ID = "abcdef123456";
 const used = (n: number, bg = 0) => ({ lastUsage: { contextWindowUsedTokens: n }, backgroundWork: { count: bg } });
 const texts = (r: Rig) => r.paseo.sent.map((s) => s.text);
 const clog = (r: Rig): any[] => { try { return readFileSync(join(r.t.dir, "compactions.log"), "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l)); } catch { return []; } };
-/** A state file whose mtime is in the past; with `write`, the records turn rewrites it (the agent doing what it was asked). */
+/** A state file whose mtime is in the past; with `write`, the records turn rewrites it and replies DONE (the agent doing what it was asked). */
 function stateFile(r: Rig, name: string, write: boolean): string {
   const sf = join(r.t.dir, name);
   writeFileSync(sf, "old"); utimesSync(sf, 1e9, 1e9);
-  if (write) { const base = r.paseo.onSend; r.paseo.onSend = async (id, text) => { if (text.startsWith("[pcic checkpoint]") && text.includes("write your open items to")) writeFileSync(sf, "OPEN ITEMS: top goal G1; agent w1 task T1; watch exp-7; promise to the owner Q3"); await base(id, text); }; }
+  if (write) { const base = r.paseo.onSend; r.paseo.onSend = async (id, text) => { const rec = text.startsWith("[pcic checkpoint]") && text.includes("write your open items to"); if (rec) writeFileSync(sf, "OPEN ITEMS: top goal G1; agent w1 task T1; watch exp-7; promise to the owner Q3"); await base(id, text); if (rec) r.paseo.say(id, "assistant_message", "DONE"); }; }
   return sf;
 }
+/** cost-R64 r3: the agent's reply to each records turn, in order (missing = no reply). */
+function replies(r: Rig, ...answers: string[]) {
+  let n = 0; const base = r.paseo.onSend;
+  r.paseo.onSend = async (id, text) => { await base(id, text); if (text.startsWith("[pcic checkpoint]")) { const a = answers[n++]; if (a) r.paseo.say(id, "assistant_message", a); } };
+}
+const cps = (r: Rig) => texts(r).filter((x) => x.startsWith("[pcic checkpoint]")).length;
 const labels = (sf: string) => ({ "ens.role": "backend", "paseo.parent-agent-id": "agt_p", "pcic.state-file": sf });
 
 test("R64 records first: the records turn names the file, then /compact with the keep list and the path, then the nudge; mtime moved means ok", async () => {
@@ -40,7 +46,7 @@ test("R64 the mtime did not move: one retry, then compact anyway and log records
 test("R64 a stale write on the first try, a good one on the retry: compacts with records ok after two records turns", async () => {
   const r = rig(); const sf = stateFile(r, "state.md", false);
   let n = 0; const base = r.paseo.onSend;
-  r.paseo.onSend = async (id, text) => { if (text.startsWith("[pcic checkpoint]") && ++n === 2) writeFileSync(sf, "late write"); await base(id, text); };
+  r.paseo.onSend = async (id, text) => { const second = text.startsWith("[pcic checkpoint]") && ++n === 2; if (second) writeFileSync(sf, "late write"); await base(id, text); if (second) r.paseo.say(id, "assistant_message", "DONE"); };
   await idleAgent(r, ID, { labels: labels(sf), ...used(210000) }); await r.run();
   assert.deepEqual(texts(r), [stateRecordsText(sf), stateRecordsText(sf), `/compact ${KEEP_LIST} State file: ${sf}`, nudgeText(sf)]);
   assert.equal(clog(r)[0].records, "ok");
@@ -81,6 +87,43 @@ test("R64 an idle compaction of an agent with a state file uses the records turn
   assert.deepEqual(texts(r), [stateRecordsText(sf), `/compact ${KEEP_LIST} State file: ${sf}`, nudgeText(sf)]);
   assert.equal(clog(r)[0].trigger, "idle"); assert.equal(clog(r)[0].records, "ok");
   r.cleanup();
+});
+// ---- cost-R64 r3: the retry is skipped only on DONE + a file at least as new as the agent's last work --------------
+test("cost-R64 DONE and a fresh file (written before the records turn, after the last work): no retry, exactly one checkpoint, records ok", async () => {
+  const r = rig(); const sf = join(r.t.dir, "state.md"); writeFileSync(sf, "OPEN ITEMS written just before the request"); // mtime now; the agent's last work is at T0
+  replies(r, "DONE");
+  await idleAgent(r, ID, { labels: labels(sf), ...used(210000) }); await r.run();
+  assert.deepEqual(texts(r), [stateRecordsText(sf), `/compact ${KEEP_LIST} State file: ${sf}`, nudgeText(sf)]);
+  assert.equal(cps(r), 1); assert.equal(clog(r)[0].records, "ok");
+  r.cleanup();
+});
+test("cost-R64 DONE but a stale file (older than the last work): one retry, then stale", async () => {
+  const r = rig(); const sf = stateFile(r, "state.md", false);
+  replies(r, "DONE", "DONE");
+  await idleAgent(r, ID, { labels: labels(sf), ...used(210000) }); await r.run();
+  assert.equal(cps(r), 2); assert.equal(clog(r)[0].records, "stale");
+  r.cleanup();
+});
+test("cost-R64 no DONE (the file was written): one retry, then stale; at most two checkpoints", async () => {
+  const r = rig(); const sf = join(r.t.dir, "state.md"); writeFileSync(sf, "old"); utimesSync(sf, 1e9, 1e9);
+  const base = r.paseo.onSend; r.paseo.onSend = async (id, text) => { if (text.startsWith("[pcic checkpoint]")) writeFileSync(sf, "written, but no DONE"); await base(id, text); r.paseo.say(id, "assistant_message", "records failed: disk"); };
+  await idleAgent(r, ID, { labels: labels(sf), ...used(210000) }); await r.run();
+  assert.equal(cps(r), 2); assert.equal(clog(r)[0].records, "stale");
+  r.cleanup();
+});
+test("cost-R64 one compaction gives exactly one checkpoint send on each path: hard, soft, idle coordinator (state file), idle plain (awt)", async () => {
+  const hard = rig(); const sf1 = stateFile(hard, "s1.md", true);
+  await idleAgent(hard, ID, { labels: labels(sf1), ...used(210000) }); await hard.run();
+  assert.equal(cps(hard), 1, "hard"); hard.cleanup();
+  const soft = rig(); const sf2 = stateFile(soft, "s2.md", true);
+  await idleAgent(soft, ID, { labels: labels(sf2), ...used(160000) }); soft.clock.set(T0 + 61_000); await soft.sweep(); await soft.run();
+  assert.equal(cps(soft), 1, "soft"); assert.ok(texts(soft).some((x) => x.startsWith("/compact")), "soft compacted"); soft.cleanup();
+  const idle = rig({ cfg: { forceCompact: false } }); const sf3 = stateFile(idle, "s3.md", true);
+  await idleAgent(idle, ID, { labels: labels(sf3), ...used(130000) }); idle.clock.set(T0 + 3300_000 + 1000); await idle.sweep(); await idle.run();
+  assert.equal(cps(idle), 1, "idle coordinator"); idle.cleanup();
+  const plain = rig();
+  await idleAgent(plain, "plain0000000", used(130000)); plain.clock.set(T0 + 3300_000 + 1000); await plain.sweep(); await plain.run();
+  assert.equal(cps(plain), 1, "idle plain"); assert.ok(texts(plain).some((x) => x.startsWith("/compact"))); plain.cleanup();
 });
 test("R64 no state file known: as before, state none in the log, no nudge", async () => {
   const r = rig();

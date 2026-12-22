@@ -26,6 +26,8 @@ export interface Agent {
   g12TurnStart: number | null;
   /** g12-R70: G12 idle turns sent and not yet seen starting; the anchor whose one checkpoint turn G12 already sent; the seat soft line was sent. */
   g12Own: number; recordsDoneAnchor: number | null; seatSoftNoted: boolean;
+  /** g12-R69 guard 1: foreign turn starts seen; G12 cleared the agent since the last size reading (its drop is logged as `g12`). */
+  foreignSeq: number; g12Cleared: boolean;
 }
 export type Trigger = "soft" | "hard" | "idle" | "manual";
 type Kind = "idle" | "soft" | "hard" | "planned";
@@ -61,7 +63,8 @@ export function createPcic(deps: Deps) {
   const cards = makeCards({ home, env, now, cfg: () => cfg, store, log, paseo: () => paseo, sender });
   const g12 = makeG12({ home, env, now, cfg: () => cfg, store, log, paseo: () => paseo, sender, effects: deps.effects, timer, // g12-R58..R75, off unless g12.enabled
     markOwn: (id) => { const a = agents.get(id); if (a) a.g12Own++; },
-    idleRefused: (id, anchor) => { const a = agents.get(id); if (a && a.anchor === anchor) a.recordsDoneAnchor = anchor; } });
+    idleRefused: (id, anchor) => { const a = agents.get(id); if (a && a.anchor === anchor) a.recordsDoneAnchor = anchor; },
+    cleared: (id) => { const a = agents.get(id); if (a) a.g12Cleared = true; } });
   const watchers = new Set<FSWatcher>();
 
   const reloadConfig = () => {
@@ -91,7 +94,7 @@ export function createPcic(deps: Deps) {
   };
   const mk = (id: string, cwd: string, labels: Record<string, string>, parent: string | null): Agent => {
     let a = agents.get(id);
-    if (!a) agents.set(id, (a = { id, cwd, parent, labels: labels ?? {}, state: "active", anchor: 0, due: 0, deadline: 0, ttlObs: null, turnStart: null, ownActive: false, job: null, tokens: null, bg: 0, trigger: "idle", lastTokens: null, force: null, turnsSince: 0, lastForceAt: 0, afterWatch: false, coolNoted: false, sf: false, records: null, nudged: null, g12TurnStart: null, g12Own: 0, recordsDoneAnchor: null, seatSoftNoted: false }));
+    if (!a) agents.set(id, (a = { id, cwd, parent, labels: labels ?? {}, state: "active", anchor: 0, due: 0, deadline: 0, ttlObs: null, turnStart: null, ownActive: false, job: null, tokens: null, bg: 0, trigger: "idle", lastTokens: null, force: null, turnsSince: 0, lastForceAt: 0, afterWatch: false, coolNoted: false, sf: false, records: null, nudged: null, g12TurnStart: null, g12Own: 0, recordsDoneAnchor: null, seatSoftNoted: false, foreignSeq: 0, g12Cleared: false }));
     a.cwd = cwd || a.cwd; a.parent = parent ?? a.parent; if (labels) a.labels = labels;
     return a;
   };
@@ -213,7 +216,7 @@ export function createPcic(deps: Deps) {
         if (await ownTurn(a, turnId ?? null)) { a.ownActive = true; return; }
         if (a.g12Own > 0 && (await g12OwnTurn(a, turnId ?? null))) { a.g12Own--; a.ownActive = true; return; } // g12-R70: the seat's idle turn is pcic's own
         if (a.job) { a.job.foreign = true; if (now() - a.job.lastSendAt <= 2000) store.hist({ agent: a.id, event: "race" }); }
-        a.state = "active"; a.turnStart = now(); a.force = null; // a new turn: the size is judged again at its end
+        a.state = "active"; a.turnStart = now(); a.force = null; a.foreignSeq++; // a new turn: the size is judged again at its end
       } catch { log("pcic: turn.before failed"); }
     },
     async "agent.turn.after"({ agent, outcome }: any, ctx: any) {
@@ -258,7 +261,7 @@ export function createPcic(deps: Deps) {
     a.turnsSince++; a.force = null;
     if (tok !== null) {
       if (a.afterWatch) { writeCompactionLog({ agent: a.id, kind: "after", after_tokens: tok, ...(a.nudged ? { nudge: a.nudged } : {}) }); a.afterWatch = false; a.nudged = null; }
-      else if (a.lastTokens !== null && tok < a.lastTokens * 0.6) writeCompactionLog({ agent: a.id, before_tokens: a.lastTokens, after_tokens: tok, trigger: "manual", background: num(s?.backgroundWork?.count) ?? 0 }); // heuristic: a drop of 40% with no pcic job is the owner's /compact
+      else if (a.lastTokens !== null && tok < a.lastTokens * 0.6) { writeCompactionLog({ agent: a.id, before_tokens: a.lastTokens, after_tokens: tok, trigger: a.g12Cleared ? "g12" : "manual", background: num(s?.backgroundWork?.count) ?? 0 }); a.g12Cleared = false; } // heuristic: a drop of 40% with no pcic job is the owner's /compact, unless G12 cleared it
       a.lastTokens = tok;
     }
     const seat = g12.seat(a);
