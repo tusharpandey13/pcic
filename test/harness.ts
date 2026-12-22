@@ -189,7 +189,7 @@ export function rig(o: RigOpts = {}): Rig {
   writeConfig(t, { staggerSeconds: 0, minContextTokens: 100000, ...o.cfg });
   const clock = new Clock();
   const logs: string[] = [];
-  let self: Rig | null = null;
+  let self: Rig | null = null, turnSeq = 0;
   const paseo = new FakePaseo(() => self);
   const pcic = createPcic({ env: t.env, now: clock.now, timer: clock.timer, log: (m) => logs.push(m), cliTimeoutMs: o.cliTimeoutMs, effects: o.effects });
   paseo.now = clock.now;
@@ -214,10 +214,11 @@ export function rig(o: RigOpts = {}): Rig {
     run: async () => { await settle(); await pcic.idle(); await settle(); },
     /** A foreign (owner) turn on an agent: turn.before, then turn.after, with a fresh session record. */
     turn: async (id, x = {}) => {
-      paseo.say(id, "user_message", x.text ?? "ZQX-PROMPT work", {}, "t-foreign");
-      await call("agent.turn.before", { agent: agentPayload(id), turnId: "t-foreign" });
+      const tid = x.text === undefined ? "t-foreign" : `t-foreign-${++turnSeq}`; // G12.AGG r1: a turn with its own text gets its own turn id (the first user message of a turn id is the one read)
+      paseo.say(id, "user_message", x.text ?? "ZQX-PROMPT work", {}, tid);
+      await call("agent.turn.before", { agent: agentPayload(id), turnId: tid });
       if (x.record !== false) r.writeSession(id, typeof x.record === "object" ? x.record : {});
-      await call("agent.turn.after", { agent: agentPayload(id), turnId: "t-foreign", outcome: x.outcome ?? { kind: "completed" } });
+      await call("agent.turn.after", { agent: agentPayload(id), turnId: tid, outcome: x.outcome ?? { kind: "completed" } });
     },
     cleanup: () => { pcic.cleanup(); t.cleanup(); },
   };

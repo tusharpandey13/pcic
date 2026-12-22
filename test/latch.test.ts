@@ -94,10 +94,10 @@ test("G12.AGG r1 (A) an outside turn that STARTS more than 20 s after the record
   await sweepAt(r, 61); assert.equal(cps(r), 1);
   idleNow(r); S(r, 61 + 10); await agentTurn(r);
   assert.equal(typeof r.pcic.state(ID)!.recordsLatchAt, "number", "started 10 s after the latch: kept");
-  S(r, 61 + 190); await agentTurn(r); // starts 190 s after the latch, 110 s inside the 5-min bound: only the new rule can clear it
+  S(r, 61 + 100); await agentTurn(r); // starts 100 s after the latch, inside the old 3-min grace and the 5-min bound: only the new 20 s rule can clear it
   assert.equal(r.pcic.state(ID)!.recordsLatchAt, null, "cleared by the outside turn");
   assert.equal(JSON.parse(readFileSync(join(r.t.home, "agents", `${ID}.json`), "utf8")).recordsLatchAt, null, "and saved");
-  await sweepAt(r, 61 + 190 + 61); // 251 s after the latch, still under 300
+  await sweepAt(r, 61 + 100 + 61); // 161 s after the latch, still under 300
   assert.equal(cps(r), 2, "asked again"); assert.equal(compacts(r), 1);
   r.cleanup();
 });
