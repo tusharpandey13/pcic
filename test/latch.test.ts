@@ -36,7 +36,7 @@ function busyAfterRecords(r: Rig, nth = 1) {
 const oldFile = (r: Rig) => { const sf = join(r.t.dir, "state.md"); writeFileSync(sf, "old handoff"); utimesSync(sf, 1e9, 1e9); return sf; };
 const reload = (r: Rig) => { r.pcic.cleanup(); return createPcic({ env: r.t.env, now: r.clock.now, timer: r.clock.timer, log: () => {} }); };
 
-test("G12.P7L abort after checkpoint_ok, then a new job within 70 s (the 22-Dec shape): one records turn, the skip logs latched-ok", async () => {
+test("cost-R66 G12.P7L abort after checkpoint_ok, then a new job within 70 s (the 22-Dec shape): one records turn, the skip logs latched-ok", async () => {
   const r = rig({ cfg }); const sf = oldFile(r);
   busyAfterRecords(r); replies(r, "DONE", "DONE");
   await idleAgent(r, ID, { labels: labels(sf), ...used(210000) }); await r.run();
@@ -126,7 +126,7 @@ test("G12.P7L r2 a non-DONE reply, then an abort before the retry: no latch, the
   idleNow(r); S(r, 90); await r.turn(ID, { record: {} });
   await sweepAt(r, 151);
   assert.equal(cps(r), 2, "asked again"); assert.equal(compacts(r), 1); assert.ok(!evs(r).includes("checkpoint_skipped:records_latched"));
-  assert.equal(clog(r)[0].records, "ok");
+  assert.equal(clog(r)[0].records, "ok-unchanged"); // DONE over the old file
   r.cleanup();
 });
 
