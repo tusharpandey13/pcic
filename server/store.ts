@@ -28,6 +28,10 @@ export function makeStore(home: string, now: () => number, log: (m: string) => v
     writeJob: (id: string, j: JobFile) => atomicWrite(p("jobs", `${safe(id)}.json`), JSON.stringify(j)),
     removeJob: (id: string) => rmSync(p("jobs", `${safe(id)}.json`), { force: true }),
     listJobs: (): string[] => { try { return readdirSync(p("jobs")).filter((f) => f.endsWith(".json")).map((f) => f.slice(0, -5)); } catch { return []; } },
+    /** G12.P7L: the few per-agent facts that must survive a reload (the records latch, the after-compaction watch). */
+    agentState: (id: string): { afterWatch?: boolean; nudged?: string | null; recordsLatchAt?: number | null } | null => readJson(p("agents", `${safe(id)}.json`)),
+    saveAgentState: (id: string, s: { afterWatch: boolean; nudged: string | null; recordsLatchAt: number | null }) => { if (!closed) try { atomicWrite(p("agents", `${safe(id)}.json`), JSON.stringify(s)); } catch {} },
+    dropAgentState: (id: string) => rmSync(p("agents", `${safe(id)}.json`), { force: true }),
     writePending: (id: string, jobId: string) => atomicWrite(p("pending", `${safe(id)}.json`), JSON.stringify({ at: now(), jobId })),
     pause: (): number | null => { const v = readJson(p("pause.json")); return v && Number.isFinite(v.until) ? v.until : null; },
     setPause: (until: number, reason: string) => atomicWrite(p("pause.json"), JSON.stringify({ until, reason })),

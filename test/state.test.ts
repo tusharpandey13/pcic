@@ -97,11 +97,11 @@ test("cost-R64 DONE and a fresh file (written before the records turn, after the
   assert.equal(cps(r), 1); assert.equal(clog(r)[0].records, "ok");
   r.cleanup();
 });
-test("cost-R64 DONE but a stale file (older than the last work): one retry, then stale", async () => {
+test("cost-R64 G12.P7L DONE over an unchanged (old) file: an honest 'nothing new', one records turn, no retry", async () => {
   const r = rig(); const sf = stateFile(r, "state.md", false);
   replies(r, "DONE", "DONE");
   await idleAgent(r, ID, { labels: labels(sf), ...used(210000) }); await r.run();
-  assert.equal(cps(r), 2); assert.equal(clog(r)[0].records, "stale");
+  assert.equal(cps(r), 1); assert.equal(clog(r)[0].records, "ok");
   r.cleanup();
 });
 test("cost-R64 no DONE (the file was written): one retry, then stale; at most two checkpoints", async () => {
