@@ -5,7 +5,7 @@
 // Respawn is `/clear` plus a reseed on the same Paseo agent (option A), so its id, labels, watches and worktree carry over.
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
-import { appendFileSync, closeSync, mkdirSync, openSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { appendFileSync, closeSync, existsSync, mkdirSync, openSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { SEEDING_DIR, SENTINEL_DATA, atomicWrite, priceFor, readJson, safeName } from "../server/common.mjs";
 import { tailLines, usageSince } from "../server/transcript.mjs";
@@ -64,7 +64,7 @@ export interface LineageState {
   lineage: string; agentId: string; n: number; start: number; turns: number; cursor: number; session: string | null; traitSet: string;
   tokens: { input: number; output: number; cache_read: number; cache_write: number }; cost: number; contextTokens: number | null;
   fired: Fired | null; selfAt: number | null; streak: number; parked: boolean; reqSince: number | null; acted: number[]; alerted: string[]; refused: string[];
-  killed?: boolean; prevSession?: string | null; parkSeen?: boolean; lostWhy?: string;
+  killed?: boolean; killedWhy?: string; prevSession?: string | null; parkSeen?: boolean; lostWhy?: string;
   /** g12-R68: the time of the last turn end seen, the fallback start of the next turn's window. */
   lastEnd?: number;
   /** g12-R73: the seed of this instance is saved and not yet delivered (set before /clear, cleared once its turn ran). */
@@ -296,11 +296,21 @@ export function makeG12(d: G12Deps) {
       const old = load(was);
       if (old && old.agentId === a.id && !old.killed) {
         endRow(old, "relabelled", "self", { next_lineage: lineage });
-        old.killed = true; old.relabelled = true; old.fired = null; save(old);
+        old.killed = true; old.killedWhy = "relabelled"; old.relabelled = true; old.fired = null; save(old);
         hist(a.id, "g12_relabelled");
       }
     }
     atomicWrite(idx, JSON.stringify({ lineage }));
+  }
+
+  /** G1.REVIVE: killed only by an archive (`killedWhy`, or for state written before it the last lineage row) and the agent is live now. */
+  async function revivable(a: AgentView, st: LineageState): Promise<boolean> {
+    if (st.relabelled) return false;
+    let why = st.killedWhy;
+    if (why === undefined) { const last = readLineageLog(logPath()).filter((x) => x.kind === "instance_end" && x.lineage_id === st.lineage).pop(); why = last?.reason === "lost:archived" ? "archived" : "other"; }
+    if (why !== "archived") return false;
+    const paseo = d.paseo(); if (!paseo) return false;
+    try { const h = paseo.agents.ref(a.id); await h.refresh(); const s = h.current(); return !!s && !s.archivedAt; } catch { return false; }
   }
 
   async function turnEnd(a: AgentView, snap: Snap | null): Promise<void> {
@@ -312,7 +322,17 @@ export function makeG12(d: G12Deps) {
     if (!st) st = fresh(lineage, a.id, 0, t); // #0 is written lazily on the first event
     if (st.agentId !== a.id) { hist(a.id, "g12_skipped", "lineage_other_agent"); return; }
     if (isSeat(a.labels)) relabel(a, lineage);
-    if (st.killed) return;
+    if (st.killed) {
+      // G1.REVIVE: a lineage ended only by an archive is live again once its agent runs a turn (archive then unarchive or revive).
+      // Any other end (pcic kill, relabel, vanished) stays dead; a skipped request is logged and left unread.
+      if (!(await revivable(a, st))) {
+        if (existsSync(join(d.home, "requests", `${safeName(a.id)}.json`))) hist(a.id, "g12_skipped", "killed");
+        return;
+      }
+      const old = st;
+      st = Object.assign(fresh(lineage, a.id, old.n + 1, t, old.traitSet), { streak: old.streak, reqSince: old.reqSince, acted: old.acted, parked: old.parked, alerted: old.alerted });
+      hist(a.id, "g12_revived", "archived_undone");
+    }
     st.turns++; st.lostWhy = undefined;
     try { await account(st); } catch {}
     const used = Number(snap?.lastUsage?.contextWindowUsedTokens);
@@ -653,7 +673,7 @@ export function makeG12(d: G12Deps) {
       if (kill) {
         endRow(st, "killed", f.by, extra);
         hist(a.id, "g12_killed");
-        st.fired = null; st.killed = true; st.n++; st.start = d.now(); st.turns = 0; st.streak = 0;
+        st.fired = null; st.killed = true; st.killedWhy = "killed"; st.n++; st.start = d.now(); st.turns = 0; st.streak = 0;
         save(st);
         try { await h.archive(); } catch { hist(a.id, "g12_archive_failed"); }
         return;
@@ -893,7 +913,7 @@ export function makeG12(d: G12Deps) {
     const rec = d.store.session(a.id);
     Object.assign(st, fresh(st.lineage, a.id, st.n + 1, d.now(), st.traitSet), { streak: st.streak, reqSince: st.reqSince, acted: st.acted, parked: st.parked, alerted: st.alerted, session: gone ? null : rec?.sessionId ?? null, lostWhy: why });
     failed(st, why);
-    if (gone) st.killed = true; // an archived or vanished agent starts no further instance
+    if (gone) { st.killed = true; st.killedWhy = s ? "archived" : "gone"; } // an archived or vanished agent starts no further instance
     return gone;
   }
 
@@ -902,7 +922,7 @@ export function makeG12(d: G12Deps) {
     if (!on() || busy.has(a.id) || !scoped(a)) return;
     const st = load(lineageOf(a));
     if (!st || st.agentId !== a.id || st.killed) return;
-    try { endRow(st, "lost:archived", "pcic-forced", { open_tool_calls: null }); st.killed = true; st.fired = null; save(st); } catch { d.log("pcic: g12 archive row failed"); }
+    try { endRow(st, "lost:archived", "pcic-forced", { open_tool_calls: null }); st.killed = true; st.killedWhy = "archived"; st.fired = null; save(st); } catch { d.log("pcic: g12 archive row failed"); }
   }
 
   /**

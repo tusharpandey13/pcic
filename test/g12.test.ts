@@ -372,3 +372,38 @@ test("T81 non-ens lineage (agent id, dash form G12.D-r2, bad form): tracked loca
   assert.equal(readLineageLog(g.log).length, 1, "an ens lineage still writes its row");
   g.r.cleanup();
 });
+
+// ---- G1.REVIVE ------------------------------------------------------------------------------------------------
+test("T107 an archived lineage is revived by the agent's next turn and reads its request; other ends stay dead; a skipped request is logged", async () => {
+  const g = await g12rig();
+  await g.r.turn(ID);
+  await g.r.call("agent.archive.after", { agent: { id: ID } });
+  assert.equal(stateOf(g).killed, true); assert.equal(stateOf(g).killedWhy, "archived");
+  // still archived in Paseo: no revival, the request is logged and left unread
+  g.r.paseo.agents_.get(ID)!.snap.archivedAt = "x";
+  writeSelfRequest(g.r.t.home, ID, g.r.clock.now()); await g.r.turn(ID);
+  assert.ok(ev(g).includes("g12_skipped:killed")); assert.equal(stateOf(g).killed, true);
+  assert.ok(existsSync(join(g.r.t.home, "requests", `${ID}.json`)), "request left unconsumed");
+  // live again: revived as the next instance, request read
+  g.r.paseo.agents_.get(ID)!.snap.archivedAt = null;
+  await g.r.turn(ID);
+  assert.ok(ev(g).includes("g12_revived:archived_undone")); assert.ok(!stateOf(g).killed); assert.equal(stateOf(g).n, 1);
+  assert.ok(!existsSync(join(g.r.t.home, "requests", `${ID}.json`)), "request read");
+  assert.equal(readLineageLog(g.log)[0].reason, "lost:archived", "the earlier end row stays");
+  g.r.cleanup();
+
+  // legacy state (no killedWhy): the last lineage row says lost:archived, so it revives too
+  const l = await g12rig();
+  await l.r.turn(ID); await l.r.call("agent.archive.after", { agent: { id: ID } });
+  const f = join(l.r.t.home, "lineages", `${LINEAGE.replace(/[^A-Za-z0-9._-]/g, "_")}.json`);
+  const st = JSON.parse(readFileSync(f, "utf8")); delete st.killedWhy; writeFileSync(f, JSON.stringify(st));
+  await l.r.turn(ID); assert.ok(ev(l).includes("g12_revived:archived_undone"));
+  l.r.cleanup();
+
+  // pcic's own kill stays dead
+  const k = await g12rig();
+  k.tools.set("requests.json", [REQUEST(3, "kill")]); await k.r.turn(ID); await sweep(k);
+  assert.equal(stateOf(k).killedWhy, "killed"); k.r.paseo.agents_.get(ID)!.snap.archivedAt = null;
+  await k.r.turn(ID); assert.ok(!ev(k).includes("g12_revived:archived_undone")); assert.equal(stateOf(k).killed, true);
+  k.r.cleanup();
+});
