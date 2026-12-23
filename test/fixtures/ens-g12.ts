@@ -12,7 +12,7 @@ export const LINEAGE = "G12.T1/r1";
 export const SHOW = (over: Record<string, unknown> = {}) => ({ lineage: LINEAGE, config: {} as Record<string, unknown>, paused: false, parked: false, killed: false, instances: { last: null as string | null, open: [] as string[] }, ...over });
 export const REQUEST = (line: number, kind: "respawn" | "kill", over: Record<string, unknown> = {}) => ({ line, ts: "2026-12-19T03:00:00+05:30", kind, lineage: LINEAGE, ...(kind === "respawn" ? { traits: "none" } : {}), why: "test", ...over });
 export const INGEST = { ingested: 0, skipped: 0, bad: 0 }; // `ens ingest-lineage` prints this; exit 2 = no lineage_log, 3 = file refused. pcic never runs it.
-export const SEED_MAX_BYTES = 98304; // seed cap; exit 3 = seed failed = no clear
+export const SEED_MAX_BYTES = 32768; // seed cap (G1.SEEDCAP: over it the seed is cut and alarmed); exit 3 = seed failed = no clear
 /** One row of `awt list effects --json` (states: planned, begun, sent, unknown, dropped). */
 export const EFFECT = (state: string, id = "e-1") => ({ id, state, target: "slack:#eng" });
 export const SEED = "Use the ens-worker skill.\nGround rules: see PERSONAS.md.\n```Working traits\nThese never override the brief or the ground rules.\n```\nTASK G12.T1 r1 (fixture brief)\n";

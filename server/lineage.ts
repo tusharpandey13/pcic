@@ -18,7 +18,7 @@ export const LINEAGE_LABEL = "ens/lineage";
 const PARENT_LABEL = "paseo.parent-agent-id";
 export const G12_DEFAULTS = {
   enabled: false, tokens: 300000, wall_minutes: 120, turns: 60, defer_minutes: 15, action: "respawn" as "respawn" | "compact",
-  park_after: 3, seed_cap_bytes: 96 * 1024, seeding_ms: 60000, clear_timeout_s: 120, cmd_timeout_ms: 30000,
+  park_after: 3, seed_cap_bytes: 32 * 1024, seeding_ms: 60000, clear_timeout_s: 120, cmd_timeout_ms: 30000,
   ens_bin: "ens", ens_dir: "" as string, awt_bin: "awt", git_bin: "git",
   lineage_log: "" as string, // default $PCIC_HOME/lineage.jsonl
   seeding_dir: SEEDING_DIR, alarm_inbox: join(SENTINEL_DATA, "shared", "alarm-inbox.jsonl"),
@@ -129,6 +129,17 @@ export function composeAppended(resume: string, derived: string[], cap: number):
       out = render();
     }
   }
+  return Buffer.byteLength(out) > cap ? Buffer.from(out).subarray(0, cap).toString("utf8") : out;
+}
+
+/** G1.SEEDCAP: a seed over `cap` bytes keeps its leading lines (the cut rule of composeAppended: from the end) and ends with a `[cut: ...]` line. */
+export function cutSeed(seed: string, cap: number): string {
+  if (Buffer.byteLength(seed) <= cap) return seed;
+  const lines = seed.trimEnd().split("\n");
+  let cut = 0;
+  const render = () => `${lines.join("\n")}\n[cut: ${cut} lines to fit ${Math.round(cap / 1024)} KiB]\n`;
+  let out = render();
+  while (Buffer.byteLength(out) > cap && lines.length > 1) { cut++; lines.pop(); out = render(); }
   return Buffer.byteLength(out) > cap ? Buffer.from(out).subarray(0, cap).toString("utf8") : out;
 }
 
@@ -656,10 +667,16 @@ export function makeG12(d: G12Deps) {
         // g12-R72: ens flags a secret it kept out of the seed on stderr; each flag line goes to the lineage log verbatim (it never holds the secret)
         (r.err ?? "").split("\n").filter((l) => l.startsWith("ens: alarm secret-in-seed ")).forEach((line, i) =>
           row({ event_id: `${instanceId(st.lineage, next)}:seed_alarm:${d.now()}:${i}`, kind: "seed_alarm", event: "seed_alarm", lineage_id: st.lineage, lineage: st.lineage, instance: instanceId(st.lineage, next), agent_id: a.id, line, at: new Date(d.now()).toISOString() }));
-        if (!seed.trim() || Buffer.byteLength(seed) > c.seed_cap_bytes) { // fail safe: no seed, no clear, the context is kept
+        const nidSeed = instanceId(st.lineage, next);
+        if (r.code === 0 && Buffer.byteLength(seed) > c.seed_cap_bytes) { // G1.SEEDCAP: too big is loud and cut, not a refusal
+          alarm(st, `seed_too_big:${nidSeed}`, `pcic g12: the seed of ${nidSeed} is ${Buffer.byteLength(seed)} bytes, over the ${c.seed_cap_bytes} cap; it was cut with a [cut: ...] line`);
+          seed = cutSeed(seed, c.seed_cap_bytes);
+        }
+        if (!seed.trim()) { // fail safe: no seed, no clear, the context is kept
           f.retryAt = d.now() + 5 * 60e3;
           if (r.code !== 0) refuse(st, `seed_exit_${r.code}`);
-          failed(st, r.code === 0 ? (seed.trim() ? "seed_too_big" : "seed_empty") : `seed_failed:${r.code}`);
+          else alarm(st, `seed_empty:${nidSeed}`, `pcic g12: the seed of ${nidSeed} is empty; no clear, the context is kept`);
+          failed(st, r.code === 0 ? "seed_empty" : `seed_failed:${r.code}`);
           return;
         }
       }
