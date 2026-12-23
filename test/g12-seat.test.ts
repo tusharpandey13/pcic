@@ -3,11 +3,12 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { createPcic } from "../server/scheduler.js";
 import { composeAppended, fenceFor, isSeat, readLineageLog, writeSelfRequest } from "../server/lineage.js";
-import { G12_SEAT_NOTICE, RECORDS_TEXT, SEAT_DROP_LINE, SEAT_IDLE_TEXT, SEAT_NO_HANDOFF_LINE, SEAT_SOFT_LINE } from "../server/types.js";
+import { G12_SEAT_NOTICE, RECORDS_TEXT, SEAT_DROP_LINE, SEAT_IDLE_TEXT, SEAT_NO_HANDOFF_LINE, SEAT_OUTSIDE_LINE, SEAT_SOFT_LINE } from "../server/types.js";
 import type { Snap } from "../server/send.js";
 import { MIN, T0, cli, historyOf, hook, readJsonFile, rig, settle, tmp, writeConfig, type Rig } from "./harness.js";
 import { ITEM, LINEAGE, NOTE, SEAT_LABELS, SEAT_LINEAGE, SEED, STATE, fakeTools } from "./fixtures/ens-g12.js";
@@ -705,4 +706,18 @@ test("g12-R75 T102 SessionStart clear: quiet while the seeding signal is valid, 
   const clear = st.hooks.SessionStart.find((e: any) => e.matcher === "clear");
   assert.match(clear.hooks[0].command, /hook SessionStart # pcic:hook$/);
   t.cleanup();
+});
+test("G1.COMPACTGUARD: a handoff ref in the configured state-file dir (outside the awt dir) counts; one outside both is dropped with its own line", async () => {
+  const sfDir0 = (r: { t: { dir: string } }) => join(r.t.dir, "handover");
+  const rigFor = async () => { const tmp = mkdtempSync(join(tmpdir(), "g1cg-")); const sf = join(tmp, "handover"); mkdirSync(sf, { recursive: true });
+    const s = await seatRig({ cfg: { stateFile: join(sf, "HANDOFF-{agentShort}.md") } }); return { s, sf, tmp }; };
+  void sfDir0;
+  const a = await rigFor(); await a.s.r.turn(ID);
+  const f = join(a.sf, "HANDOFF-x.md"); writeFileSync(f, "handoff\n"); setRef(a.s, f, a.s.r.clock.now()); writeSelfRequest(a.s.r.t.home, ID, a.s.r.clock.now()); await a.s.r.turn(ID); await sweep(a.s);
+  assert.ok(texts(a.s).includes("/clear")); assert.equal(ev(a.s).includes("g12_dropped:handoff_outside_awt"), false);
+  a.s.r.cleanup();
+  const b = await rigFor(); await b.s.r.turn(ID);
+  const o = join(b.tmp, "elsewhere.md"); writeFileSync(o, "x\n"); setRef(b.s, o, b.s.r.clock.now()); writeSelfRequest(b.s.r.t.home, ID, b.s.r.clock.now()); await b.s.r.turn(ID); await sweep(b.s);
+  assert.equal(texts(b.s).includes("/clear"), false); assert.ok(ev(b.s).includes("g12_dropped:handoff_outside_awt")); assert.ok(texts(b.s).includes(SEAT_OUTSIDE_LINE));
+  b.s.r.cleanup();
 });

@@ -12,7 +12,7 @@ import { tailLines, usageSince } from "../server/transcript.mjs";
 import { MSG_PREFIX, pcicMessageId } from "../shared/cold-card.js";
 import { realTimer, type Handle, type Outcome, type PaseoLike, type Snap, type Timer } from "./send.js";
 import type { Store } from "./store.js";
-import { G12_NOTICE, G12_SEAT_NOTICE, SEAT_DROP_LINE, SEAT_IDLE_TEXT, SEAT_NO_HANDOFF_LINE, type Config } from "./types.js";
+import { G12_NOTICE, G12_SEAT_NOTICE, SEAT_DROP_LINE, SEAT_IDLE_TEXT, SEAT_NO_HANDOFF_LINE, SEAT_OUTSIDE_LINE, type Config } from "./types.js";
 
 export const LINEAGE_LABEL = "ens/lineage";
 const PARENT_LABEL = "paseo.parent-agent-id";
@@ -755,8 +755,11 @@ export function makeG12(d: G12Deps) {
     const real = (x: string) => { try { return realpathSync(x); } catch { return null; } }; // r2 N2: a symlink out of the awt home does not count
     const lex = target && home ? (isAbsolute(target) ? resolve(target) : resolve(awtDir ?? home, target)) : null;
     const path = lex ? real(lex) : null, root = home ? real(home) : null;
+    // G1.COMPACTGUARD: the configured state-file directory (cfg.stateFile, where the handoff files live) is a second allowed root
+    const sfDir = d.cfg().stateFile ? dirname(d.cfg().stateFile) : "", sfRoot = sfDir && isAbsolute(sfDir) ? real(sfDir) : null;
+    const within = (r: string | null) => !!path && !!r && (path + "/").startsWith(r + "/") && path !== r;
     if (!target) { dropRequest(st, "no_handoff", SEAT_NO_HANDOFF_LINE); return; }
-    if (!path || !root || !(path + "/").startsWith(root + "/") || path === root) { dropRequest(st, "handoff_outside_awt", SEAT_NO_HANDOFF_LINE); return; }
+    if (!within(root) && !within(sfRoot)) { dropRequest(st, "handoff_outside_awt", SEAT_OUTSIDE_LINE); return; }
     f.by = "self";
     await clear(a, st, f, path, false);
   }
