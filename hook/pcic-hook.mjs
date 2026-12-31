@@ -88,10 +88,11 @@ export function blockMessage({ idleS, ttlS, tokens, model, cfg, prompt, card = n
   // R58: Paseo still tells a parent the blocked turn "finished" and quotes this text, so its first line says that nothing did.
   const held = cfg?.ownerActiveHours > 0;
   const notDone = card?.auto
-    ? "pcic: NOTHING FINISHED. This is not a reply: the message is held until /clear has run."
+    ? "pcic: NOTHING FINISHED. This is not a reply: the message is held and will be sent by pcic."
     : "pcic: NOTHING FINISHED. This is not a reply: the message was held back and has not run.";
   const lines = card?.auto
-    ? [head, "pcic is continuing from a checkpoint (your setting): /clear, then your message. To be asked instead: pcic config coldChoice ask"]
+    // R58: with the key on, the card is sent without /clear when a person has written somewhere by then.
+    ? [head, `pcic is continuing from a checkpoint (your setting): /clear, then your message${held ? " (no /clear if you are active by then)" : ""}. To be asked instead: pcic config coldChoice ask`]
     : [
       head,
       `Sending now rewrites the whole context${resend}`,
@@ -145,7 +146,8 @@ async function guard(input, env, cfg, home) {
   if (boundary && boundary.at > last.at) return PASS;
   const tokens = num(last.contextTokens);
   if (tokens === null || tokens < cfg.minContextTokens) return PASS;
-  if (ownerActive(home, cfg, now)) { record(home, { agent: env.PASEO_AGENT_ID, event: "guard_pass_owner", tokens }, { now, log: quiet }); return PASS; } // R58
+  // A person's own message passes also when owner.json could not be written.
+  if (ownerActive(home, cfg, now) || (cfg.ownerActiveHours > 0 && fromPerson(prompt))) { record(home, { agent: env.PASEO_AGENT_ID, event: "guard_pass_owner", tokens }, { now, log: quiet }); return PASS; } // R58
   const dir = join(home, "guard"), sid = safeName(input.session_id), marker = join(dir, `${sid}.json`);
   const claim = `${sid}.${safeName(last.uuid)}.claim`;
   const agent = env.PASEO_AGENT_ID;

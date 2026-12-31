@@ -51,7 +51,7 @@ Your message: "first words of your prompt"
 [pcic-card v1 0123456789abcdef idle=8040000 tokens=182000 resume=1.09 compact=0.55 checkpoint=0.13 awt=1]
 ```
 
-Every figure is computed from the transcript and the price table (this example is a `sonnet-4` agent: 182,000 x $6 / 1M). Slash commands and `[pcic` messages pass through, as do messages that nobody typed: another agent's, Paseo's notices about agents, schedules and heartbeats, and change request updates (Paseo marks each of them; R31 has both the current and the older form). A message you type is guarded, also when it quotes one of those markers.
+Every figure is computed from the transcript and the price table (this example is a `sonnet-4` agent: 182,000 x $6 / 1M). Slash commands and `[pcic` messages pass through, as do messages that nobody typed: another agent's, Paseo's notices about agents, schedules and heartbeats, and change request updates (Paseo marks each of them; R31 has both the current and the older form). Claude Code's own wake-ups (`<task-notification`, `<system-reminder`) pass too. A message you type is guarded, also when it quotes one of those markers.
 
 In the Paseo app, the plugin's client entry turns that block into a card, the same choice pi agents get from pcg:
 
@@ -92,7 +92,7 @@ If you step away for an hour or two and come back, a `/clear` or a held message 
 node bin/pcic.mjs config ownerActiveHours 3
 ```
 
-For three hours after your last message to any agent on this host, pcic clears nothing and delivers cold messages as they are. The idle job compacts only agents at 200K tokens or more. A message counts as yours unless Paseo marks it as an agent's, a notice or a schedule, or it starts with `[agent]`, `[pcic` or `/`; so a script or a Claude Code loop that sends bare text also counts. With the window set, a message pcic does hold back (you have been away longer) starts with `pcic: NOTHING FINISHED`, because Paseo tells a parent agent that the turn finished. The default, `0`, turns all of this off.
+For three hours after your last message to any agent on this host, pcic clears nothing and delivers cold messages as they are. The idle job compacts only agents at 200K tokens or more. A message counts as yours unless Paseo marks it as an agent's, a notice or a schedule, or it starts with `[agent]`, `[pcic`, `<task-notification` or `<system-reminder`, or is `/clear` or `/compact` (other slash commands count); so a script or a Claude Code loop that sends bare text also counts. The key needs the hooks from `pcic install`. With the window set, a message pcic does hold back (you have been away longer) starts with `pcic: NOTHING FINISHED`, because Paseo tells a parent agent that the turn finished. The default, `0`, turns all of this off.
 
 What it costs, as an estimate from the price table for `opus-5-5`, for two agents at 150K tokens and three pauses of one to three hours in a day:
 

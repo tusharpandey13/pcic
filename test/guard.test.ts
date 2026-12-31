@@ -58,6 +58,8 @@ test("T63 (R31) agent, notice, schedule and automation messages pass, in the new
     ["old envelope", `<paseo-system version="1" kind="agent-message" message-id="m1" source-agent-id="agt_0002">\nthe report is ready\n</paseo-system>`],
     ["old schedule envelope", "<paseo-system>\nRun the nightly check.\n</paseo-system>"],
     ["old envelope before its text", "<paseo-system>from agt_0002</paseo-system> the report is ready"],
+    ["Claude Code task notification", "<task-notification>\n<task-id>job-1</task-id>\n<status>completed</status>\n</task-notification>"],
+    ["Claude Code system reminder", "<system-reminder>\nA watched file changed.\n</system-reminder>"],
   ];
   for (const [name, prompt] of cases) { const r = await guardOn(prompt); assert.deepEqual([r.code, r.stdout, r.stderr], [0, "", ""], name); }
 });
@@ -70,6 +72,7 @@ test("T63 (R31) a typed message is held back, also when it quotes a marker", asy
     ["marker quoted in the middle, unmarked", middle],
     ["old envelope quoted in the middle, as Paseo delivers it", marked(oldMiddle, "user-message")],
     ["old envelope quoted in the middle, unmarked", oldMiddle],
+    ["wake-up tags quoted in the middle", "why does it say <task-notification> and <system-reminder> in the log?"],
     ["marker quoted at the end", marked(`what is this line?\n\n${QUOTE}`, "user-message")],
     ["typed beside an agent message", `${BY_AGENT}\n\n${marked("and my question", "user-message")}`],
     ["typed before an agent message", `my question\n\n${BY_AGENT}`],

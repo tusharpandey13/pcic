@@ -91,9 +91,12 @@ function splitMarked(text) {
   return { messages, rest };
 }
 
+/** Claude Code's own wake-ups: nobody typed them and they carry no Paseo marker. */
+const HARNESS = /^\s*<(task-notification|system-reminder)\b/;
+
 /**
  * R31, R58: who sent a prompt. Returns the texts in it that Paseo does not mark as coming from an agent, a notice, a schedule or an
- * automation; an empty list means nobody typed any of it. Paseo 0.18.1 and later mark such a message after its text (`user-message`
+ * automation, and that are not Claude Code's own wake-ups; an empty list means nobody typed any of it. Paseo 0.18.1 and later mark such a message after its text (`user-message`
  * is a person's); older builds open it with `<paseo-system`. Marker syntax quoted inside a text does not count.
  * @param {string} prompt
  * @returns {string[]}
@@ -105,13 +108,13 @@ export function typedTexts(prompt) {
     return inner.messages.length && !inner.rest ? typedTexts(m.body) : [m.body];
   });
   if ((rest || !messages.length) && !/^\s*<paseo-system\b/.test(rest)) typed.unshift(rest);
-  return typed;
+  return typed.filter((t) => !HARNESS.test(t));
 }
 
-/** R58: does this prompt carry a message a person typed? A message starting `[agent]`, a pcic text and a slash command are not a person's. */
+/** R58: does this prompt carry a message a person typed? A message starting `[agent]`, a pcic text, `/clear` and `/compact` (the commands pcic sends) are not a person's. */
 export function fromPerson(prompt) {
   if (typeof prompt !== "string") return false;
-  return typedTexts(prompt).some((body) => { const t = body.trim(); return t !== "" && !/^(\[agent\]|\[pcic|\/|<task-notification\b|<system-reminder\b)/.test(t); });
+  return typedTexts(prompt).some((body) => { const t = body.trim(); return t !== "" && !/^(\[agent\]|\[pcic|\/(clear|compact)(?!\S))/.test(t); });
 }
 
 const ownerFile = (home) => join(home, "owner.json");
