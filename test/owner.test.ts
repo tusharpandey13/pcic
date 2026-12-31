@@ -47,7 +47,9 @@ test("T60 (R58) a person's own cold message is delivered as it is", async () => 
   assert.ok(!existsSync(join(t.home, "cards"))); t.cleanup();
 });
 
-test("T60 (R58) while a person wrote to any agent within the window, agent messages pass too; after it, they are held", async () => {
+// Still held by the guard (no Paseo marker, R31) and not the owner's (R58): a script's bare `[agent]` text.
+const HELD = "[agent] ZQX-PROMPT a script needs an answer";
+test("T60 (R58) while a person wrote to any agent within the window, messages that are not theirs pass too; after it, they are held", async () => {
   const cases: [string, number, Record<string, string>, number][] = [
     ["one hour ago", NOW - HOUR, {}, 0],
     ["just inside", NOW - 3 * HOUR + MIN, {}, 0],
@@ -57,15 +59,15 @@ test("T60 (R58) while a person wrote to any agent within the window, agent messa
   for (const [name, at, extra, code] of cases) {
     const t = tmp(); writeConfig(t, { ownerActiveHours: 3 }); const p = cold(t);
     await personElsewhere(t, p, at, extra);
-    assert.equal((await run(t, p, AGENT)).code, code, name);
-    assert.equal(readJsonFile(ownerFile(t)).at, at, `${name}: an agent message does not move the time`); t.cleanup();
+    assert.equal((await run(t, p, HELD)).code, code, name);
+    assert.equal(readJsonFile(ownerFile(t)).at, at, `${name}: a message that is not theirs does not move the time`); t.cleanup();
   }
 });
 
 test("T61 (R58) a held message says first that nothing finished, keeps its card line and stays within 600 characters", async () => {
   for (const coldChoice of ["ask", "checkpoint"]) {
     const t = tmp(); writeConfig(t, { ownerActiveHours: 3, coldChoice });
-    const r = await run(t, cold(t), AGENT, { AWT_DIR: t.dir });
+    const r = await run(t, cold(t), HELD, { AWT_DIR: t.dir });
     assert.equal(r.code, 2, coldChoice);
     assert.match(r.stderr.split("\n")[0], /^pcic: NOTHING FINISHED\. This is not a reply: /, coldChoice);
     assert.ok(r.stderr.trimEnd().length <= 600, `${coldChoice} ${r.stderr.length}`);
