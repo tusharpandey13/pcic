@@ -4,7 +4,7 @@ import { execFile } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { readdirSync, rmSync, statSync } from "node:fs";
 import { join } from "node:path";
-import { atomicWrite, createExcl, fromPerson, hookActive, loadConfig, noteOwner, nowMs, num, ownerActive, pcicHome, priceFor, readJson, record, safeName } from "../server/common.mjs";
+import { atomicWrite, createExcl, fromPerson, hookActive, loadConfig, noteOwner, nowMs, num, ownerActive, pcicHome, priceFor, readJson, record, safeName, typedTexts } from "../server/common.mjs";
 import { cardLine, writeCard } from "../server/card.mjs";
 import { lastUserText, readTail, tailLines } from "../server/transcript.mjs";
 
@@ -135,7 +135,7 @@ async function estimates({ tokens, ttlS, model, cfg, prompt, env }) {
 async function guard(input, env, cfg, home) {
   if (!cfg.guard) return PASS;
   const prompt = typeof input.prompt === "string" ? input.prompt : "";
-  if (/^\s*\//.test(prompt) || prompt.startsWith("[pcic") || prompt.includes("<paseo-system")) return PASS;
+  if (/^\s*\//.test(prompt) || prompt.startsWith("[pcic") || !typedTexts(prompt).length) return PASS;
   if (typeof input.transcript_path !== "string" || typeof input.session_id !== "string") return PASS;
   const { last, ttlObserved, boundary } = await readTail(input.transcript_path);
   if (!last || last.at === null || !last.uuid) return PASS;

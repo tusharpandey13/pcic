@@ -71,6 +71,7 @@ Companion to `SPEC.md`. Tier T runs everywhere at $0. Tier E runs a real, isolat
 | T48 | R32, R54 | A blocked prompt, then a resend at 9 min, at 11 min, and 55 h later on the same last assistant entry; a marker with no `at` | 9 min passes (`guard_pass_marker`); 11 min and 55 h block again with a new card and claim; a marker with no `at` counts as expired |
 | T49 | R47, R54 | A card answered with `resume` an hour after it was written | The marker's `at` is the send time and holds the card's `lastAssistantUuid`, so the guard passes the resent prompt |
 | T47 | R22, R23, R25, R53 | A rig with `sendMode` auto, 60 s after start; a `/compact` turn with a model reply | No agent created, nothing sent, no `verdict.json`, no `probe` event; no `not_plain` failure and the mode stays plugin |
+| T63 | R31 | Cold prompts with each Paseo marker kind, two marked messages in one prompt, pcic's resend of a marked message, the older envelope forms; then typed prompts, among them ones that quote either marker, as Paseo delivers them and unmarked | Every message nobody typed exits 0 with no output; every typed one blocks (exit 2) |
 
 ## Tier E (live, isolated, paid)
 

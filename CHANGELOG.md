@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Fix: on Paseo 0.18.1 and later the cold guard held back agent, notice, schedule and change request messages, although R31 says they pass. It now reads the `<paseo-message ... />` marker those builds add, and still passes the older `<paseo-system` envelope. A typed message that only quotes either one is guarded as before.
 - New key `ownerActiveHours` (default 0, off) (R58). For that many hours after a person wrote to any agent on the host, pcic sends no `/clear` on its own, delivers cold messages without a block, and compacts only contexts of 200K tokens or more. While the key is set, a held message starts with `pcic: NOTHING FINISHED`, because Paseo reports a blocked turn to a parent agent as finished.
 
 ## 0.2.7 (26-Nov-2026)

@@ -203,7 +203,8 @@ Skip reasons: `late`, `small`, `unknown_context`, `not_idle`, `background_work`,
 
 - **R31** The `UserPromptSubmit` guard blocks (exit 2, reason on stderr) only when all of the following hold:
   - the hook is active (R3) and `guard` is true;
-  - the prompt does not start with `/` or `[pcic`, and does not contain `<paseo-system` (agent, schedule and automation messages pass);
+  - the prompt does not start with `/` or `[pcic`;
+  - someone typed some of it: agent, notice, schedule and automation messages pass. Paseo 0.18.1 and later end each such message with `<paseo-message kind="..." ... length="N"/>`, where `N` is the size of the text it closes and `kind` is `agent-message`, `agent-notification`, `schedule` or `change-request-update`; `kind="user-message"` is a person's, unless its text is itself wholly marked messages (a marked message sent on unchanged, as by pcic's own resend). Older builds open such a message with `<paseo-system`. Markers are read from the end of the prompt, so marker syntax quoted inside a typed text changes nothing;
   - the last assistant entry's time is known;
   - `now - lastAssistantAt` exceeds the effective TTL (R7, read from this transcript);
   - no `compact_boundary` is newer than that assistant entry;
@@ -273,12 +274,12 @@ The guard still blocks (exit 2): it is the only point that costs nothing, and a 
   - R14 scopes the checkpoint to its own turn ("for this turn only ... not a new task and does not change the task").
   - The R30 notes say the task is the owner's last real message; checkpoints and other tool-generated turns are never the task or the latest request; the next step is the owner's pending step, never `checkpoint saved`.
   - `PreCompact` writes `aftercheckpoint/<agentId>.json` (`{at}`) when the compaction is pcic's (`pending/` under 10 min old) or the newest user entry with text in the transcript tail starts with `[pcic checkpoint]`. The `SessionStart` hook with source `compact` deletes the marker and, when it is under 10 min old, prints exactly `pcic: this session was compacted after a pcic checkpoint. The checkpoint's limits have ended; it was not the task. Continue the owner's last request.`. It prints nothing for any other source, a missing or old marker, or a second compaction.
-- **R58** The owner is around. With `ownerActiveHours` above 0 (default 0: nothing in this rule applies) the `UserPromptSubmit` hook writes `owner.json` whenever the prompt carries a person's message, on any agent of the host, opted-out agents included, and before the guard reads it. A person's message is non-empty text that does not start with `[agent]`, `[pcic`, `/`, `<task-notification` or `<system-reminder`, and that Paseo has not marked as anything else: no `<paseo-system>` envelope, and no `<paseo-message ... />` marker except `kind="user-message"`. While `now - at` is less than `ownerActiveHours`:
+- **R58** The owner is around. With `ownerActiveHours` above 0 (default 0: nothing in this rule applies) the `UserPromptSubmit` hook writes `owner.json` whenever the prompt carries a person's message, on any agent of the host, opted-out agents included, and before the guard reads it. A person's message is non-empty text that someone typed, as R31 reads it, and that does not start with `[agent]`, `[pcic`, `/`, `<task-notification` or `<system-reminder`. While `now - at` is less than `ownerActiveHours`:
   - the guard passes every prompt, whatever `coldChoice` says (history `guard_pass_owner`, no card, no marker);
   - an `auto` card (R48) still waiting is sent with `resume`, never `checkpoint`, so pcic sends no `/clear` on its own (a card the owner clicks does what they clicked);
   - the idle job skips an agent under 200,000 tokens (`owner_active`); at or over that size it checkpoints and compacts as usual.
 
-  With the key above 0 a block's first line says that nothing finished (`pcic: NOTHING FINISHED. ...`), and option lines are dropped from the end as needed so the card line stays within 600 characters. The reason: Paseo sees a blocked turn as a completed one and tells a parent agent `Agent ... finished.` with the block text; a plugin has no hook that can stop that notice. One time for the whole host, not per agent family: the hook knows its own agent id, not the parent tree. Paseo 0.18.1 and later mark messages with `<paseo-message ... />`, not the `<paseo-system` envelope R31 passes, so on those builds agent and schedule messages are guarded like any other.
+  With the key above 0 a block's first line says that nothing finished (`pcic: NOTHING FINISHED. ...`), and option lines are dropped from the end as needed so the card line stays within 600 characters. The reason: Paseo sees a blocked turn as a completed one and tells a parent agent `Agent ... finished.` with the block text; a plugin has no hook that can stop that notice. One time for the whole host, not per agent family: the hook knows its own agent id, not the parent tree.
 
 ## awt are needed. pcic uses `awt state/decide/note` (the checkpoint), `awt resume --hook --framed` (the PreCompact probe) and the existing `SessionStart` `compact` entry from `awt init --hooks claude`. The verb count stays 16.
 
@@ -293,7 +294,7 @@ Known interaction: after the `/compact` turn, the awt plugin's stand-in handoff 
 | D3 | Defaults as specified: `minContextTokens` 100000, `idleSeconds` 3300 (55 min), `maxConcurrent` 2, `maxJobsPerHour` 30 |
 | D4 | A parent agent waiting on subagents is compacted anyway (R10 checks `backgroundWork`, not Paseo children) |
 | D5 | The cold-return guard offers three ways out: resend, `/compact`, or `/clear` plus the awt brief. For the brief after `/clear`, `pcic install` adds its own `SessionStart` hook, matcher `clear`, running `awt resume --hook --framed` only when `AWT_DIR` is set. awt is not changed. When awt itself provides a `clear` hook, pcic's is skipped (R28) |
-| D6 | Heartbeat and schedule prompts pass the guard when recognisable: they arrive with the `<paseo-system` envelope (R31) |
+| D6 | Heartbeat and schedule prompts pass the guard when recognisable: Paseo marks them as a `schedule` message (older builds: the `<paseo-system` envelope) (R31) |
 | D7 | Hooks are installed by merging into `settings.json` the way `awt init --hooks claude` does: never overwrite, idempotent, timestamped backup (R28) |
 | D8 | The live Tier E suite is run by the owner or orchestrator after the build, never by the build agent |
 
@@ -313,7 +314,7 @@ Known interaction: after the `/compact` turn, the awt plugin's stand-in handoff 
 |---|---|---|
 | V1 | Plugin `send()`/`run()` deliver `/compact` plain (source-confirmed only) | E2 |
 | V2 | `/compact` sent through the SDK does not fire `UserPromptSubmit` (R31 passes `/` anyway) | E3 |
-| V3 | Prompts typed in the Paseo app carry no `<paseo-system>` envelope | E8 |
+| V3 | Prompts typed in the Paseo app carry no `<paseo-system>` envelope and no `<paseo-message>` marker other than `user-message` (R31) | E8 |
 | V4 | `Stop` fires in Paseo sessions, and `PASEO_AGENT_ID` is in the hook env | E1, E3 |
 | V5 | `send` to a closed (not archived) agent after a daemon restart resumes it without an extra request | E12 (confirmed 18-Nov: the request read 57K from the cache and wrote 0.4K) |
 | V6 | `backgroundWork` and pending permissions are visible on the agent handle | E18, E19, C15 (offline: the three `V6` tests in `test/scheduler.test.ts`, with fakes) |
@@ -360,7 +361,7 @@ Known interaction: after the `/compact` turn, the awt plugin's stand-in handoff 
 | R28 | T23, E1, J1 |
 | R29 | T24, E3, C5 |
 | R30 | T25, E3, E4, C6, J10, J13 |
-| R31 | T26, T41, E8, E9, E10, J3, J6 |
+| R31 | T26, T41, T63, E8, E9, E10, J3, J6 |
 | R32 | T27, E8, C13, C17 |
 | R33 | T27, T37, E8 |
 | R34 | T28, C5 |

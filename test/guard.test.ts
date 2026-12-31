@@ -38,6 +38,46 @@ test("T26 a shorter configured TTL shortens the window, never lengthens it", asy
   const t2 = tmp(); writeConfig(t2, { ttlSeconds: 7200 }); const r2 = await run(t2, cold(t2, { at: NOW - 70 * MIN }), "x"); assert.equal(r2.code, 2); assert.match(r2.stderr, /cache lasts 1h/); t.cleanup(); t2.cleanup();
 });
 
+// T63 (R31): who sent the prompt. The marker forms are the ones Paseo writes; all texts and ids are made up.
+const marked = (body: string, kind: string, attrs = "") => `${body}\n\n<paseo-message kind="${kind}" message-id="m1"${attrs} length="${body.length}"/>`;
+const FROM = ` source-agent-id="agt_0002" source-agent-title="helper"`;
+const BY_AGENT = marked("ZQX-PROMPT the report is ready", "agent-message", FROM);
+const QUOTE = `<paseo-message kind="agent-message" message-id="m0" source-agent-id="agt_0002" length="12"/>`;
+const guardOn = async (prompt: string) => { const t = tmp(); const r = await run(t, cold(t), prompt); t.cleanup(); return r; };
+
+test("T63 (R31) agent, notice, schedule and automation messages pass, in the new form and the old", async () => {
+  const cases: [string, string][] = [
+    ["agent message", BY_AGENT],
+    ["agent notification", marked("Agent helper finished.", "agent-notification", `${FROM} event="finished"`)],
+    ["schedule", marked("Run the nightly check.", "schedule")],
+    ["change request update", marked("A review was added.", "change-request-update", ` source-url="https://example.com/pr/1"`)],
+    ["two messages in one prompt", `${BY_AGENT}\n\n${marked("Run the nightly check.", "schedule")}`],
+    ["a message that quotes a marker", marked(`look at ${QUOTE} here`, "agent-message", FROM)],
+    ["a trailing newline", `${BY_AGENT}\n`],
+    ["pcic's resend of an agent message", marked(BY_AGENT, "user-message")],
+    ["old envelope", `<paseo-system version="1" kind="agent-message" message-id="m1" source-agent-id="agt_0002">\nthe report is ready\n</paseo-system>`],
+    ["old schedule envelope", "<paseo-system>\nRun the nightly check.\n</paseo-system>"],
+    ["old envelope before its text", "<paseo-system>from agt_0002</paseo-system> the report is ready"],
+  ];
+  for (const [name, prompt] of cases) { const r = await guardOn(prompt); assert.deepEqual([r.code, r.stdout, r.stderr], [0, "", ""], name); }
+});
+test("T63 (R31) a typed message is held back, also when it quotes a marker", async () => {
+  const middle = `why does it end with ${QUOTE} in the log?`;
+  const oldMiddle = "why does it say <paseo-system>x</paseo-system> in the log?";
+  const cases: [string, string][] = [
+    ["typed", "ZQX-PROMPT please continue"],
+    ["marker quoted in the middle, as Paseo delivers it", marked(middle, "user-message")],
+    ["marker quoted in the middle, unmarked", middle],
+    ["old envelope quoted in the middle, as Paseo delivers it", marked(oldMiddle, "user-message")],
+    ["old envelope quoted in the middle, unmarked", oldMiddle],
+    ["marker quoted at the end", marked(`what is this line?\n\n${QUOTE}`, "user-message")],
+    ["typed beside an agent message", `${BY_AGENT}\n\n${marked("and my question", "user-message")}`],
+    ["typed before an agent message", `my question\n\n${BY_AGENT}`],
+    ["a marker whose length is longer than the text", `hi\n\n<paseo-message kind="agent-message" message-id="m1" length="999"/>`],
+  ];
+  for (const [name, prompt] of cases) assert.equal((await guardOn(prompt)).code, 2, name);
+});
+
 // T27 (R32, R33)
 test("T27 same prompt twice: block then pass; a different prompt after a block passes; a new gap blocks again", async () => {
   const t = tmp(); const p = cold(t);

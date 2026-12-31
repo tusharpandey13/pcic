@@ -51,7 +51,7 @@ Your message: "first words of your prompt"
 [pcic-card v1 0123456789abcdef idle=8040000 tokens=182000 resume=1.09 compact=0.55 checkpoint=0.13 awt=1]
 ```
 
-Every figure is computed from the transcript and the price table (this example is a `sonnet-4` agent: 182,000 x $6 / 1M). Slash commands and `[pcic` messages pass through, as do Paseo agent, schedule and heartbeat messages in the `<paseo-system>` envelope. Paseo 0.18.1 and later mark those messages differently, so there they are guarded like any other.
+Every figure is computed from the transcript and the price table (this example is a `sonnet-4` agent: 182,000 x $6 / 1M). Slash commands and `[pcic` messages pass through, as do messages that nobody typed: another agent's, Paseo's notices about agents, schedules and heartbeats, and change request updates (Paseo marks each of them; R31 has both the current and the older form). A message you type is guarded, also when it quotes one of those markers.
 
 In the Paseo app, the plugin's client entry turns that block into a card, the same choice pi agents get from pcg:
 

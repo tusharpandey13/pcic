@@ -75,18 +75,43 @@ export function priceFor(model, cfg) {
 /** R58: while the owner is active, the idle job still compacts a context at or over this size. */
 export const OWNER_ACTIVE_HARD_TOKENS = 200000;
 
+// The marker Paseo 0.18.1 and later append after a delivered message; its `length` is the size of the text it closes.
+const MARKER = /\n\n<paseo-message((?:\s+[a-z-]+="[^"<>]*")+)\/>$/;
+/** The marked messages that end `text`, read from the end as Paseo does, and the unmarked text before them. */
+function splitMarked(text) {
+  const messages = [];
+  let rest = text.replace(/\n+$/, "");
+  for (let m; (m = MARKER.exec(rest)); ) {
+    const kind = /\skind="([^"]*)"/.exec(m[1])?.[1];
+    const length = Number(/\slength="(\d+)"/.exec(m[1])?.[1] ?? NaN);
+    if (!kind || !(length <= m.index)) break;
+    messages.push({ kind, body: rest.slice(m.index - length, m.index) });
+    rest = rest.slice(0, m.index - length).replace(/\n+$/, "");
+  }
+  return { messages, rest };
+}
+
 /**
- * R58: does this prompt carry a message a person typed? Paseo appends `<paseo-message kind="..."/>` after each message it delivers for an
- * agent, a notice or a schedule (older builds wrap it in `<paseo-system>`); a person's text has no marker, or kind `user-message`.
- * A message starting `[agent]`, a pcic text and a slash command are not a person's.
+ * R31, R58: who sent a prompt. Returns the texts in it that Paseo does not mark as coming from an agent, a notice, a schedule or an
+ * automation; an empty list means nobody typed any of it. Paseo 0.18.1 and later mark such a message after its text (`user-message`
+ * is a person's); older builds open it with `<paseo-system`. Marker syntax quoted inside a text does not count.
+ * @param {string} prompt
+ * @returns {string[]}
  */
+export function typedTexts(prompt) {
+  const { messages, rest } = splitMarked(prompt);
+  const typed = messages.filter((m) => m.kind === "user-message").flatMap((m) => {
+    const inner = splitMarked(m.body); // a marked message sent on whole (pcic's own resend) is judged by its own marker
+    return inner.messages.length && !inner.rest ? typedTexts(m.body) : [m.body];
+  });
+  if ((rest || !messages.length) && !/^\s*<paseo-system\b/.test(rest)) typed.unshift(rest);
+  return typed;
+}
+
+/** R58: does this prompt carry a message a person typed? A message starting `[agent]`, a pcic text and a slash command are not a person's. */
 export function fromPerson(prompt) {
   if (typeof prompt !== "string") return false;
-  const own = (body) => { const t = body.trim(); return t !== "" && !/^(\[agent\]|\[pcic|\/|<task-notification\b|<system-reminder\b)/.test(t); };
-  const parts = prompt.replace(/<paseo-system\b[\s\S]*?<\/paseo-system>/g, "").split(/(<paseo-message\s[^<>]*\/>)/);
-  if (parts.length === 1) return own(parts[0]);
-  // parts: body, marker, body, marker, ... A person's message is a non-empty body closed by a user-message marker.
-  return parts.some((m, i) => i % 2 === 1 && /\skind="user-message"/.test(m) && own(parts[i - 1]));
+  return typedTexts(prompt).some((body) => { const t = body.trim(); return t !== "" && !/^(\[agent\]|\[pcic|\/|<task-notification\b|<system-reminder\b)/.test(t); });
 }
 
 const ownerFile = (home) => join(home, "owner.json");
