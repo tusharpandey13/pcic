@@ -4,7 +4,7 @@ import { execFile } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { readdirSync, rmSync, statSync } from "node:fs";
 import { join } from "node:path";
-import { atomicWrite, createExcl, hookActive, loadConfig, nowMs, num, pcicHome, priceFor, readJson, record, safeName } from "../server/common.mjs";
+import { atomicWrite, createExcl, fromPerson, hookActive, loadConfig, noteOwner, nowMs, num, ownerActive, pcicHome, priceFor, readJson, record, safeName } from "../server/common.mjs";
 import { cardLine, writeCard } from "../server/card.mjs";
 import { lastUserText, readTail, tailLines } from "../server/transcript.mjs";
 
@@ -85,6 +85,11 @@ export function blockMessage({ idleS, ttlS, tokens, model, cfg, prompt, card = n
   const resend = p ? `: ${usd((tokens * p[ttlS <= 300 ? "write5m" : "write1h"]) / 1e6)} (estimate; on a subscription, plan usage).` : ".";
   const compact = p ? `${usd((tokens * p.input + 2000 * p.output) / 1e6)} once (estimate), then` : "first, then";
   const head = `pcic: this agent's prompt cache has likely expired (idle ${fmtIdle(idleS)}; cache lasts ${fmtTtl(ttlS)}). Context about ${kfmt(tokens)} tokens.`;
+  // R58: Paseo still tells a parent the blocked turn "finished" and quotes this text, so its first line says that nothing did.
+  const held = cfg?.ownerActiveHours > 0;
+  const notDone = card?.auto
+    ? "pcic: NOTHING FINISHED. This is not a reply: the message is held until /clear has run."
+    : "pcic: NOTHING FINISHED. This is not a reply: the message was held back and has not run.";
   const lines = card?.auto
     ? [head, "pcic is continuing from a checkpoint (your setting): /clear, then your message. To be asked instead: pcic config coldChoice ask"]
     : [
@@ -95,6 +100,11 @@ export function blockMessage({ idleS, ttlS, tokens, model, cfg, prompt, card = n
       "- Or send /clear: start empty (the awt brief is added back when AWT_DIR is set).",
     ];
   const tag = card ? "\n" + cardLine(card) : "";
+  if (held) {
+    lines.unshift(notDone);
+    // The card line must survive the 600-character limit: drop option lines from the end to make room.
+    while (lines.length > 3 && (lines.join("\n") + tag).length > 600) lines.pop();
+  }
   const base = lines.join("\n");
   const flat = String(prompt ?? "").replace(/\s+/g, " ").trim();
   // The echo (J3.4: the block erases the prompt from the input) is the longest of 60, 40 or 20 characters that still fits.
@@ -135,6 +145,7 @@ async function guard(input, env, cfg, home) {
   if (boundary && boundary.at > last.at) return PASS;
   const tokens = num(last.contextTokens);
   if (tokens === null || tokens < cfg.minContextTokens) return PASS;
+  if (ownerActive(home, cfg, now)) { record(home, { agent: env.PASEO_AGENT_ID, event: "guard_pass_owner", tokens }, { now, log: quiet }); return PASS; } // R58
   const dir = join(home, "guard"), sid = safeName(input.session_id), marker = join(dir, `${sid}.json`);
   const claim = `${sid}.${safeName(last.uuid)}.claim`;
   const agent = env.PASEO_AGENT_ID;
@@ -180,9 +191,12 @@ const HANDLERS = { Stop: stop, PreCompact: preCompact, UserPromptSubmit: guard, 
 export async function run(event, input, env = process.env) {
   try {
     const h = HANDLERS[event];
-    if (!h || !hookActive(env)) return PASS;
+    if (!h || !env.PASEO_AGENT_ID) return PASS;
     const cfg = loadConfig(env);
     if (!cfg.enabled) return PASS;
+    // R58: an opted-out agent still shows that the owner is there; written before the guard reads it, so this message counts.
+    if (event === "UserPromptSubmit" && cfg.ownerActiveHours > 0 && fromPerson(input?.prompt)) noteOwner(pcicHome(env), nowMs(env));
+    if (!hookActive(env)) return PASS;
     const work = h(input && typeof input === "object" ? input : {}, env, cfg, pcicHome(env)).catch(() => PASS);
     if (event !== "UserPromptSubmit") return await work;
     return await Promise.race([work, new Promise((r) => setTimeout(() => r(PASS), 1500).unref())]);

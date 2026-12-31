@@ -2,7 +2,7 @@
 import { randomUUID } from "node:crypto";
 import { mkdirSync, statSync, watch, type FSWatcher } from "node:fs";
 import { join } from "node:path";
-import { loadConfig, num, pcicHome } from "../server/common.mjs";
+import { OWNER_ACTIVE_HARD_TOKENS, loadConfig, num, ownerActive, pcicHome } from "../server/common.mjs";
 import { MSG_PREFIX } from "../shared/cold-card.js";
 import { makeSender, realTimer, turnFirstUser, type Handle, type PaseoLike, type Snap, type Timer } from "./send.js";
 import { makeStore, type SessionRecord } from "./store.js";
@@ -100,6 +100,7 @@ export function createPcic(deps: Deps) {
     const tokens = used ? used : num(store.session(a.id)?.contextTokens) || null;
     if (tokens === null) return "unknown_context";
     if (tokens < cfg.minContextTokens) return "small";
+    if (tokens < OWNER_ACTIVE_HARD_TOKENS && ownerActive(home, cfg, now())) return "owner_active"; // R58
     if (strict && effTtl(a, store.session(a.id)) <= 300 && cfg.ttlSeconds > 600) return "ttl_5m";
     return null;
   }

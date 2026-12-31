@@ -51,7 +51,7 @@ Your message: "first words of your prompt"
 [pcic-card v1 0123456789abcdef idle=8040000 tokens=182000 resume=1.09 compact=0.55 checkpoint=0.13 awt=1]
 ```
 
-Every figure is computed from the transcript and the price table (this example is a `sonnet-4` agent: 182,000 x $6 / 1M). Slash commands, `[pcic` messages and Paseo agent, schedule and heartbeat messages pass through.
+Every figure is computed from the transcript and the price table (this example is a `sonnet-4` agent: 182,000 x $6 / 1M). Slash commands and `[pcic` messages pass through, as do Paseo agent, schedule and heartbeat messages in the `<paseo-system>` envelope. Paseo 0.18.1 and later mark those messages differently, so there they are guarded like any other.
 
 In the Paseo app, the plugin's client entry turns that block into a card, the same choice pi agents get from pcg:
 
@@ -83,6 +83,27 @@ pcic sends these only when the agent is idle (a running agent answers "busy" and
 | `"checkpoint"` | Blocks once, then pcic runs `/clear` and sends your prompt itself; the card shows a plain row saying so |
 
 Change it back with `node bin/pcic.mjs config coldChoice ask`. Without the client entry (an older app, or a plugin installed without it) you see the plain text above and the three ways out still work. Whether the card renders for a locally installed plugin is checked live, not yet verified (SPEC V11, V13).
+
+### While you are around: `ownerActiveHours`
+
+If you step away for an hour or two and come back, a `/clear` or a held message can cost you more than the cache does. Set the window:
+
+```sh
+node bin/pcic.mjs config ownerActiveHours 3
+```
+
+For three hours after your last message to any agent on this host, pcic clears nothing and delivers cold messages as they are. The idle job compacts only agents at 200K tokens or more. A message counts as yours unless Paseo marks it as an agent's, a notice or a schedule, or it starts with `[agent]`, `[pcic` or `/`; so a script or a Claude Code loop that sends bare text also counts. With the window set, a message pcic does hold back (you have been away longer) starts with `pcic: NOTHING FINISHED`, because Paseo tells a parent agent that the turn finished. The default, `0`, turns all of this off.
+
+What it costs, as an estimate from the price table for `opus-5-5`, for two agents at 150K tokens and three pauses of one to three hours in a day:
+
+| | Arithmetic | Per day |
+|---|---|---|
+| Both contexts written again after each pause | 3 × 2 × 150,000 × $8 / 1M | $7.20 |
+| Without the key: one agent compacted and one cleared per pause | 3 × about $0.40 | $1.20 |
+| Larger contexts read on every model request | about 130,000 extra × $0.20 / 1M × 200 requests | $5.20 |
+| **Extra cost with the key** | 7.20 − 1.20 + 5.20 | **about $11** |
+
+Pauses under an hour cost the same either way: the cache is still warm.
 
 ## Architecture
 
@@ -146,6 +167,7 @@ State lives in `PCIC_HOME`, default `${XDG_DATA_HOME:-~/.local/share}/pcic`. Set
 | `freshContextTokens` | `20000` | Tokens a fresh session starts with; used only for the card's checkpoint estimate |
 | `markerSeconds` | `600` | After a block, how long sending again passes with full context |
 | `prices` | `null` | Your own $/M prices, keyed by a substring of the model id: `{"input", "write5m", "write1h", "read", "output"}`. Used only for the guard's estimate |
+| `ownerActiveHours` | `0` | Hours after your last message during which pcic clears nothing and holds nothing back. `0` turns it off |
 
 To exclude one agent, give it the Paseo label `pcic=off`. To turn pcic off everywhere, set `"enabled": false`.
 

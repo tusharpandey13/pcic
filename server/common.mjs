@@ -32,6 +32,7 @@ export const SCHEMA = {
   coldChoice: ["ask", (v) => v === "ask" || v === "resume" || v === "checkpoint"], freshContextTokens: [20000, int(0)], markerSeconds: [600, int(0)],
   // $/M tokens per model family, from the Anthropic pricing page (18-Nov-2026). Matched by regex on the model id, first hit wins.
   prices: [null, (v) => v === null || (typeof v === "object" && !Array.isArray(v))],
+  ownerActiveHours: [0, (v) => num(v) !== null],
 };
 /** Family prices: [regex source, {input, write5m, write1h, read, output}]. Haiku 5.5 is the tier for prompts up to 100K. */
 export const PRICES = [
@@ -69,6 +70,33 @@ export function priceFor(model, cfg) {
   if (own) return own[1];
   const hit = PRICES.find(([re]) => re.test(model));
   return hit ? hit[1] : null;
+}
+
+/** R58: while the owner is active, the idle job still compacts a context at or over this size. */
+export const OWNER_ACTIVE_HARD_TOKENS = 200000;
+
+/**
+ * R58: does this prompt carry a message a person typed? Paseo appends `<paseo-message kind="..."/>` after each message it delivers for an
+ * agent, a notice or a schedule (older builds wrap it in `<paseo-system>`); a person's text has no marker, or kind `user-message`.
+ * A message starting `[agent]`, a pcic text and a slash command are not a person's.
+ */
+export function fromPerson(prompt) {
+  if (typeof prompt !== "string") return false;
+  const own = (body) => { const t = body.trim(); return t !== "" && !/^(\[agent\]|\[pcic|\/|<task-notification\b|<system-reminder\b)/.test(t); };
+  const parts = prompt.replace(/<paseo-system\b[\s\S]*?<\/paseo-system>/g, "").split(/(<paseo-message\s[^<>]*\/>)/);
+  if (parts.length === 1) return own(parts[0]);
+  // parts: body, marker, body, marker, ... A person's message is a non-empty body closed by a user-message marker.
+  return parts.some((m, i) => i % 2 === 1 && /\skind="user-message"/.test(m) && own(parts[i - 1]));
+}
+
+const ownerFile = (home) => join(home, "owner.json");
+/** R58: remember when a person last wrote to any agent on this host. A failed write changes nothing. */
+export function noteOwner(home, now) { try { atomicWrite(ownerFile(home), JSON.stringify({ at: now }), 0o600); } catch {} }
+/** R58: a person wrote within the last `ownerActiveHours`. Always false with the key at 0. */
+export function ownerActive(home, cfg, now) {
+  if (!(cfg.ownerActiveHours > 0)) return false;
+  const at = num(readJson(ownerFile(home))?.at);
+  return at !== null && Math.abs(now - at) < cfg.ownerActiveHours * 3600e3;
 }
 
 /** Temp file in the same directory, then rename. */

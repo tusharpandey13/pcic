@@ -2,7 +2,7 @@
 // Never logs or records the prompt. Sends only the owner's own blocked prompt, `/clear` and `/compact` (R42).
 import { existsSync, readdirSync, renameSync, rmSync } from "node:fs";
 import { join } from "node:path";
-import { atomicWrite, num, readJson, safeName, setConfigKey } from "./common.mjs";
+import { atomicWrite, num, ownerActive, readJson, safeName, setConfigKey } from "./common.mjs";
 import { CARD_ID, CARD_TTL_MS, cardPath, cardsDir, pruneCards, usedPath } from "./card.mjs";
 import { readTail } from "./transcript.mjs";
 import { rows, type Handle, type Outcome, type PaseoLike } from "./send.js";
@@ -123,7 +123,8 @@ export function makeCards(d: CardDeps) {
         const card = readJson(cardPath(home, id));
         if (!valid(card) || card.auto !== true || !CARD_ID.test(id) || (!all && waiting.has(id))) continue;
         if (now() - card.createdAt > AUTO_MAX_AGE_MS) { rmSync(cardPath(home, id), { force: true }); store.hist({ agent: card.agentId, event: "card_failed", reason: "auto_stale" }); continue; }
-        const r = await choose({ cardId: id, choice: "checkpoint", always: false }); // not_idle releases the claim: the next sweep tries again
+        // R58: no automatic /clear while the owner is active; the blocked message goes out as it is. not_idle releases the claim: the next sweep tries again.
+        const r = await choose({ cardId: id, choice: ownerActive(home, d.cfg(), now()) ? "resume" : "checkpoint", always: false });
         if (r.status === "not_idle") waiting.add(id); else waiting.delete(id);
       }
     } catch { d.log("pcic: auto card scan failed"); }

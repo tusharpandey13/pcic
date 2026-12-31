@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- New key `ownerActiveHours` (default 0, off) (R58). For that many hours after a person wrote to any agent on the host, pcic sends no `/clear` on its own, delivers cold messages without a block, and compacts only contexts of 200K tokens or more. While the key is set, a held message starts with `pcic: NOTHING FINISHED`, because Paseo reports a blocked turn to a parent agent as finished.
+
 ## 0.2.7 (26-Nov-2026)
 
 - Fix: after an idle checkpoint and compaction, an agent could take the checkpoint as its task, reply `checkpoint saved` and never pick its work back up (R57). The checkpoint text is now a maintenance turn scoped to itself. The compaction notes say the task is the owner's last real message and the next step is the owner's pending step. A new `SessionStart` `compact` hook says the checkpoint's limits have ended. Run `pcic install` again to add the fifth hook entry.

@@ -79,6 +79,7 @@ State dir `PCIC_HOME`, default `${XDG_DATA_HOME:-~/.local/share}/pcic`:
 | `guard/<sessionId>.json` | guard hook | `{lastAssistantUuid, at}` (R32) |
 | `cards/<cardId>.json` | guard hook | the cold-return card, mode 0600, holds the owner's blocked prompt (R44). `<cardId>.used` replaces it when claimed (R47) |
 | `pause.json` | plugin | `{until, reason}` (R27) |
+| `owner.json` | prompt hook | `{at}`: when a person last wrote to any agent on this host; only with `ownerActiveHours` above 0 (R58) |
 | `history.jsonl` | plugin and hooks | event log (R40) |
 
 Every file write goes to a temp file and is then renamed into place. Claims use `O_EXCL`. Nothing is read back from history.
@@ -112,6 +113,7 @@ One JSON file, `$PCIC_HOME/config.json`. The plugin rereads it when its mtime ch
 | `freshContextTokens` | `20000` | Tokens a fresh session starts with (Claude Code's system prompt and tools); used only for the card's `checkpoint` estimate (R44, V12) |
 | `markerSeconds` | `600` | How long the R32 marker lets a blocked prompt's resend pass (R54) |
 | `prices` | published per-model prices, filled in at implementation from the pricing page (not from memory) | $/M tokens: `input`, `write1h`, `write5m`, `read`, `output` per model family. Used only for the guard's estimate |
+| `ownerActiveHours` | `0` (off) | For this many hours after a person wrote to any agent on the host, pcic clears nothing and delivers cold messages as they are (R58) |
 
 ## State machine (per claude agent, plugin side)
 
@@ -125,7 +127,7 @@ One JSON file, `$PCIC_HOME/config.json`. The plugin rereads it when its mtime ch
 | `compact` | Re-check passed, `/compact` sent | `done(compacted \| compact_unverified \| compact_failed)`; `done(aborted_user)` |
 | `done(result)` / `skipped(reason)` | terminal for this anchor | `active` at the next foreign turn |
 
-Skip reasons: `late`, `small`, `unknown_context`, `not_idle`, `background_work`, `subagent`, `opted_out`, `excluded`, `paused`, `rate_cap`, `ttl_5m`, `claimed`, `disabled`.
+Skip reasons: `late`, `small`, `unknown_context`, `not_idle`, `background_work`, `subagent`, `opted_out`, `excluded`, `paused`, `rate_cap`, `ttl_5m`, `claimed`, `disabled`, `owner_active` (R58).
 
 ## Rules
 
@@ -271,6 +273,12 @@ The guard still blocks (exit 2): it is the only point that costs nothing, and a 
   - R14 scopes the checkpoint to its own turn ("for this turn only ... not a new task and does not change the task").
   - The R30 notes say the task is the owner's last real message; checkpoints and other tool-generated turns are never the task or the latest request; the next step is the owner's pending step, never `checkpoint saved`.
   - `PreCompact` writes `aftercheckpoint/<agentId>.json` (`{at}`) when the compaction is pcic's (`pending/` under 10 min old) or the newest user entry with text in the transcript tail starts with `[pcic checkpoint]`. The `SessionStart` hook with source `compact` deletes the marker and, when it is under 10 min old, prints exactly `pcic: this session was compacted after a pcic checkpoint. The checkpoint's limits have ended; it was not the task. Continue the owner's last request.`. It prints nothing for any other source, a missing or old marker, or a second compaction.
+- **R58** The owner is around. With `ownerActiveHours` above 0 (default 0: nothing in this rule applies) the `UserPromptSubmit` hook writes `owner.json` whenever the prompt carries a person's message, on any agent of the host, opted-out agents included, and before the guard reads it. A person's message is non-empty text that does not start with `[agent]`, `[pcic`, `/`, `<task-notification` or `<system-reminder`, and that Paseo has not marked as anything else: no `<paseo-system>` envelope, and no `<paseo-message ... />` marker except `kind="user-message"`. While `now - at` is less than `ownerActiveHours`:
+  - the guard passes every prompt, whatever `coldChoice` says (history `guard_pass_owner`, no card, no marker);
+  - an `auto` card (R48) still waiting is sent with `resume`, never `checkpoint`, so pcic sends no `/clear` on its own (a card the owner clicks does what they clicked);
+  - the idle job skips an agent under 200,000 tokens (`owner_active`); at or over that size it checkpoints and compacts as usual.
+
+  With the key above 0 a block's first line says that nothing finished (`pcic: NOTHING FINISHED. ...`), and option lines are dropped from the end as needed so the card line stays within 600 characters. The reason: Paseo sees a blocked turn as a completed one and tells a parent agent `Agent ... finished.` with the block text; a plugin has no hook that can stop that notice. One time for the whole host, not per agent family: the hook knows its own agent id, not the parent tree. Paseo 0.18.1 and later mark messages with `<paseo-message ... />`, not the `<paseo-system` envelope R31 passes, so on those builds agent and schedule messages are guarded like any other.
 
 ## awt are needed. pcic uses `awt state/decide/note` (the checkpoint), `awt resume --hook --framed` (the PreCompact probe) and the existing `SessionStart` `compact` entry from `awt init --hooks claude`. The verb count stays 16.
 
@@ -379,3 +387,4 @@ Known interaction: after the `/compact` turn, the awt plugin's stand-in handoff 
 | R55 | T56 |
 | R56 | T57 |
 | R57 | T58, E21 |
+| R58 | T59, T60, T61, T62 |
