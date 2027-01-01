@@ -84,7 +84,8 @@ export function createPcic(deps: Deps) {
     const queued = a.state === "queued";
     if (a.state !== "active") { a.state = state; a.result = result; } // when the owner is back, the new turn owns the state
     // R61: leave the cause for the guard. A job that ran for an earlier idle period says nothing about this one.
-    if (result !== "compacted" && result !== "claimed" && !(a.job && a.job.anchor !== a.anchor)) noteWhy(home, a.id, a.anchor, causeOf(a, ev.reason ?? result, queued));
+    // R39: a job that ends after cleanup writes nothing.
+    if (!closed && result !== "compacted" && result !== "claimed" && !(a.job && a.job.anchor !== a.anchor)) noteWhy(home, a.id, a.anchor, causeOf(a, ev.reason ?? result, queued));
     store.hist({ agent: a.id, ...ev });
   };
   /** R61: only what pcic knows; null for every other skip or failure. */

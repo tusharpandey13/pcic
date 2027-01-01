@@ -156,7 +156,8 @@ test("T68 (R62) awake again at 58 minutes, with a minute or more of cache left: 
 async function slept(cfg: Record<string, unknown>, n: number, wakeAt: number, before: (r: Rig) => void = () => {}) {
   const r = rig({ cfg: { checkpoint: "off", ...cfg } });
   for (let i = n - 1; i >= 0; i--) { r.paseo.add(`c${i}`); await r.pcic.start(r.paseo); await r.turn(`c${i}`, { record: { lastAssistantAt: T0 - i * MIN } }); }
-  await r.sweep(); before(r); r.clock.set(wakeAt); for (let k = 0; k < 3; k++) { await r.sweep(); await r.run(); }
+  await r.sweep(); before(r);
+  for (let k = 0; k < 4; k++) { r.clock.set(wakeAt + k * 20_000); await r.sweep(); await r.run(); } // more than one sweep: at most two jobs run at once
   return r;
 }
 const compacted = (r: Rig) => r.paseo.sent.map((s) => s.id).sort();
