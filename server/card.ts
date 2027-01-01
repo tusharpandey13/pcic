@@ -13,6 +13,8 @@ import { msgId } from "../shared/cold-card.js";
 export type CardChoice = "resume" | "compact" | "checkpoint" | "dismiss";
 export type CardStatus = "sent" | "dismissed" | "already_used" | "not_idle" | "expired" | "failed";
 export interface CardResult { status: CardStatus; detail?: string }
+/** R60: what became of an auto compact card, for its row. `message` comes only with `not_sent`. */
+export interface CardState { state: "pending" | "sent" | "sent_full" | "sent_asis" | "not_sent" | "unknown"; message?: string }
 /** An auto card (R48) is acted on only while it is this young; later the owner has probably moved on. */
 export const AUTO_MAX_AGE_MS = 10 * 60e3;
 
@@ -21,9 +23,12 @@ export interface CardDeps {
   paseo: () => PaseoLike | null;
   sender: { turn(id: string, text: string, s: number, messageId?: string): Promise<Outcome>; compact(id: string, s: number, messageId?: string): Promise<Outcome>; say(id: string, text: string, messageId?: string): Promise<boolean> };
 }
-interface CardFile { v: number; cardId: string; agentId: string; prompt: string; createdAt: number; auto?: boolean; awt?: boolean; sessionId?: string; lastAssistantUuid?: string }
+interface CardFile { v: number; cardId: string; agentId: string; prompt: string; createdAt: number; auto?: boolean; awt?: boolean; sessionId?: string; lastAssistantUuid?: string;
+  /** R60, on an auto card only: `compact` = compact then send; `send` = the compaction already ran (`result`), only the send is left. */
+  then?: "compact" | "send"; result?: "compacted" | "failed" }
 
 const valid = (c: unknown): c is CardFile => !!c && typeof c === "object" && typeof (c as CardFile).agentId === "string" && typeof (c as CardFile).prompt === "string" && num((c as CardFile).createdAt) !== null;
+const compacting = (c: CardFile) => c.auto === true && (c.then === "compact" || c.then === "send");
 
 export function makeCards(d: CardDeps) {
   const { home, now, store } = d;
@@ -54,6 +59,55 @@ export function makeCards(d: CardDeps) {
     return false;
   }
 
+  /** R54: refresh the guard's marker so the resent prompt passes, however long after the block. */
+  const passGuard = (card: CardFile) => {
+    if (typeof card.sessionId !== "string" || typeof card.lastAssistantUuid !== "string") return;
+    try { atomicWrite(join(home, "guard", `${safeName(card.sessionId)}.json`), JSON.stringify({ lastAssistantUuid: card.lastAssistantUuid, at: now() })); } catch {}
+  };
+  /** The claimed card. It keeps no prompt, except (R60) while an auto compact card's message is not known to be sent. */
+  const writeUsed = (card: CardFile, keepPrompt: boolean, extra: { outcome?: CardState["state"] } = {}) => {
+    const { prompt, ...rest } = card;
+    try { atomicWrite(usedPath(home, card.cardId), JSON.stringify({ ...rest, ...(keepPrompt ? { prompt } : {}), usedAt: now(), ...extra }), 0o600); } catch {}
+  };
+
+  /** R60: an auto compact card. Compact, then send; when the compaction fails or cannot be confirmed, send with the full context. */
+  async function compactThenSend(card: CardFile, compact: boolean, release: (over: Partial<CardFile>) => void): Promise<CardResult> {
+    const { cardId } = card, id = card.agentId;
+    let result = card.result;
+    if (compact) {
+      let reason: string | null = null;
+      try {
+        const t0 = now();
+        store.writePending(id, "card");
+        const out = await d.sender.compact(id, d.cfg().compactTimeoutSeconds, msgId("compact", cardId));
+        if (out.kind !== "completed") reason = `compact_${out.kind === "failed" ? out.code : out.kind}`;
+        else if (!(await compactVerified(id, t0))) reason = "compact_unverified";
+      } catch { reason = "compact_error"; }
+      result = reason ? "failed" : "compacted";
+      if (reason) store.hist({ agent: id, event: "card_fallback", reason });
+    }
+    // Busy (or the plugin lost its client) right before the send: keep the card; only the send is left, for the sweep.
+    if (await idleNow(id)) { release({ then: "send", result }); return { status: "not_idle" }; }
+    passGuard(card);
+    const sent = await d.sender.say(id, card.prompt, msgId("prompt", cardId));
+    writeUsed(card, !sent, { outcome: !sent ? "not_sent" : result === "compacted" ? "sent" : result === "failed" ? "sent_full" : "sent_asis" });
+    return sent ? { status: "sent" } : fail(card, "send_failed");
+  }
+
+  /** R60: what the row of an auto compact card shows. */
+  function status(cardId: string): CardState {
+    if (!CARD_ID.test(cardId)) return { state: "unknown" };
+    const card = readJson(cardPath(home, cardId));
+    if (valid(card) && compacting(card)) return now() - card.createdAt > AUTO_MAX_AGE_MS ? { state: "not_sent", message: card.prompt } : { state: "pending" };
+    const u = readJson(usedPath(home, cardId)) as (Partial<CardFile> & { outcome?: CardState["state"]; usedAt?: number }) | null;
+    if (!u || (u.then !== "compact" && u.then !== "send")) return { state: "unknown" };
+    const message = typeof u.prompt === "string" ? u.prompt : undefined;
+    if (u.outcome) return u.outcome === "not_sent" && message !== undefined ? { state: u.outcome, message } : { state: u.outcome };
+    // Claimed, no outcome, long past any compaction: Paseo or the plugin stopped in the middle of it.
+    if (message !== undefined && now() - (num(u.usedAt) ?? 0) > 2 * d.cfg().compactTimeoutSeconds * 1000) return { state: "not_sent", message };
+    return { state: "pending" };
+  }
+
   /** R47 */
   async function choose(input: { cardId: string; choice: CardChoice; always?: boolean }): Promise<CardResult> {
     const { cardId, choice } = input;
@@ -63,10 +117,10 @@ export function makeCards(d: CardDeps) {
     if (now() - card.createdAt > CARD_TTL_MS) { rmSync(cardPath(home, cardId), { force: true }); store.hist({ agent: card.agentId, event: "card_failed", reason: "expired" }); return { status: "expired" }; }
     // The claim: only one caller wins the rename. The used file keeps no prompt.
     try { renameSync(cardPath(home, cardId), usedPath(home, cardId)); } catch { return { status: "already_used" }; }
-    const { prompt, ...rest } = card;
-    try { atomicWrite(usedPath(home, cardId), JSON.stringify({ ...rest, usedAt: now() }), 0o600); } catch {}
-    const release = () => { try { atomicWrite(cardPath(home, cardId), JSON.stringify(card), 0o600); rmSync(usedPath(home, cardId), { force: true }); } catch {} };
-    const always = !!input.always && (choice === "resume" || choice === "checkpoint");
+    const { prompt } = card;
+    writeUsed(card, compacting(card));
+    const release = (over: Partial<CardFile> = {}) => { try { atomicWrite(cardPath(home, cardId), JSON.stringify({ ...card, ...over }), 0o600); rmSync(usedPath(home, cardId), { force: true }); } catch {} };
+    const always = !!input.always && (choice === "resume" || choice === "checkpoint" || choice === "compact");
     if (choice === "dismiss") { rmSync(usedPath(home, cardId), { force: true }); store.hist({ agent: card.agentId, event: "card_choice", choice, always: false }); return { status: "dismissed" }; }
 
     const cfg = d.cfg(), id = card.agentId;
@@ -82,11 +136,8 @@ export function makeCards(d: CardDeps) {
       return (await d.sender.say(id, prompt, msgId("prompt", cardId))) ? { status: "sent" } : fail(card, "send_failed");
     };
     try {
-      if (choice === "resume") {
-        // R54: refresh the marker so the guard passes a card answered after markerSeconds.
-        if (typeof card.sessionId === "string" && typeof card.lastAssistantUuid === "string") try { atomicWrite(join(home, "guard", `${safeName(card.sessionId)}.json`), JSON.stringify({ lastAssistantUuid: card.lastAssistantUuid, at: now() })); } catch {}
-        return await sendPrompt();
-      }
+      if (compacting(card)) return await compactThenSend(card, choice === "compact", release);
+      if (choice === "resume") { passGuard(card); return await sendPrompt(); }
       if (choice === "compact") {
         const t0 = now();
         try { store.writePending(id, "card"); } catch { return fail(card, "state"); }
@@ -114,6 +165,14 @@ export function makeCards(d: CardDeps) {
       do { again = false; againAll = false; await scanOnce(full); full = againAll; } while (again);
     } finally { scanning = false; }
   }
+  /** An auto card that waited too long. A checkpoint card is dropped; a compact card (R60) keeps the message, so its row can show it. */
+  function giveUp(card: CardFile, id: string) {
+    try {
+      if (compacting(card)) { renameSync(cardPath(home, id), usedPath(home, id)); writeUsed(card, true, { outcome: "not_sent" }); }
+      else rmSync(cardPath(home, id), { force: true });
+    } catch { return; } // another scan took it
+    store.hist({ agent: card.agentId, event: "card_failed", reason: "auto_stale" });
+  }
   async function scanOnce(all: boolean): Promise<void> {
     try {
       let files: string[] = [];
@@ -122,16 +181,18 @@ export function makeCards(d: CardDeps) {
         const id = f.slice(0, -5);
         const card = readJson(cardPath(home, id));
         if (!valid(card) || card.auto !== true || !CARD_ID.test(id) || (!all && waiting.has(id))) continue;
-        if (now() - card.createdAt > AUTO_MAX_AGE_MS) { rmSync(cardPath(home, id), { force: true }); store.hist({ agent: card.agentId, event: "card_failed", reason: "auto_stale" }); continue; }
-        // R58: no automatic /clear while the owner is active; the blocked message goes out as it is. not_idle releases the claim: the next sweep tries again.
-        const r = await choose({ cardId: id, choice: ownerActive(home, d.cfg(), now()) ? "resume" : "checkpoint", always: false });
-        if (r.status === "not_idle") waiting.add(id); else waiting.delete(id);
+        if (now() - card.createdAt > AUTO_MAX_AGE_MS) { giveUp(card, id); continue; }
+        // R58: no automatic /clear or /compact while the owner is active; the blocked message goes out as it is. not_idle releases the claim: the next sweep tries again.
+        const choice = card.then === "send" || ownerActive(home, d.cfg(), now()) ? "resume" : card.then === "compact" ? "compact" : "checkpoint";
+        const r = await choose({ cardId: id, choice, always: false });
+        // A card that is still there was released: only the sweep tries it again.
+        if (r.status === "not_idle" || existsSync(cardPath(home, id))) waiting.add(id); else waiting.delete(id);
       }
     } catch { d.log("pcic: auto card scan failed"); }
   }
 
   /** R49 */
   const prune = () => pruneCards(home, now());
-  return { choose, autoScan, prune };
+  return { choose, autoScan, prune, status };
 }
 export type Cards = ReturnType<typeof makeCards>;

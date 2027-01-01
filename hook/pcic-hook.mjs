@@ -4,7 +4,7 @@ import { execFile } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { readdirSync, rmSync, statSync } from "node:fs";
 import { join } from "node:path";
-import { atomicWrite, createExcl, fromPerson, hookActive, loadConfig, noteOwner, nowMs, num, ownerActive, pcicHome, priceFor, readJson, record, safeName, typedTexts } from "../server/common.mjs";
+import { atomicWrite, createExcl, fromPerson, hookActive, loadConfig, noteOwner, nowMs, num, ownerActive, pcicHome, priceFor, readJson, record, safeName, typedTexts, whyMissed, WHY_TEXT } from "../server/common.mjs";
 import { cardLine, writeCard } from "../server/card.mjs";
 import { lastUserText, readTail, tailLines } from "../server/transcript.mjs";
 
@@ -80,9 +80,11 @@ const kfmt = (n) => (n >= 1000 ? `${Math.round(n / 1000)}K` : String(n));
 const usd = (n) => `about $${n.toFixed(2)}`;
 
 /** R33. Every figure is computed; at most 600 characters including the card line (R44). Without a known model the dollar figures are left out. */
-export function blockMessage({ idleS, ttlS, tokens, model, cfg, prompt, card = null }) {
+export function blockMessage({ idleS, ttlS, tokens, model, cfg, prompt, card = null, why = null }) {
   const p = priceFor(model, cfg);
-  const resend = p ? `: ${usd((tokens * p[ttlS <= 300 ? "write5m" : "write1h"]) / 1e6)} (estimate; on a subscription, plan usage).` : ".";
+  // R61: with a cause to name, the two long lines are shortened to keep room for it.
+  const reason = why ? WHY_TEXT[why] : null;
+  const resend = p ? `: ${usd((tokens * p[ttlS <= 300 ? "write5m" : "write1h"]) / 1e6)} (estimate${reason ? "" : "; on a subscription, plan usage"}).` : ".";
   const compact = p ? `${usd((tokens * p.input + 2000 * p.output) / 1e6)} once (estimate), then` : "first, then";
   const head = `pcic: this agent's prompt cache has likely expired (idle ${fmtIdle(idleS)}; cache lasts ${fmtTtl(ttlS)}). Context about ${kfmt(tokens)} tokens.`;
   // R58: Paseo still tells a parent the blocked turn "finished" and quotes this text, so its first line says that nothing did.
@@ -90,22 +92,27 @@ export function blockMessage({ idleS, ttlS, tokens, model, cfg, prompt, card = n
   const notDone = card?.auto
     ? "pcic: NOTHING FINISHED. This is not a reply: the message is held and will be sent by pcic."
     : "pcic: NOTHING FINISHED. This is not a reply: the message was held back and has not run.";
+  // R58: with the key on, an auto card is sent as it is when a person has written somewhere by then.
+  const auto = card?.then === "compact"
+    ? `pcic is compacting first, then sends your message itself (your setting)${held ? " (no compaction if you are active by then)" : ""}. To be asked instead: pcic config coldChoice ask`
+    : `pcic is continuing from a checkpoint (your setting): /clear, then your message${held ? " (no /clear if you are active by then)" : ""}. To be asked instead: pcic config coldChoice ask`;
   const lines = card?.auto
-    // R58: with the key on, the card is sent without /clear when a person has written somewhere by then.
-    ? [head, `pcic is continuing from a checkpoint (your setting): /clear, then your message${held ? " (no /clear if you are active by then)" : ""}. To be asked instead: pcic config coldChoice ask`]
+    ? [head, auto]
     : [
       head,
       `Sending now rewrites the whole context${resend}`,
       "- Send the same message again: full context, no second stop.",
       `- Or send /compact ${p ? "first: " : ""}${compact} the context is about ${kfmt(Math.min(tokens, 15000))} tokens.`,
-      "- Or send /clear: start empty (the awt brief is added back when AWT_DIR is set).",
+      reason ? "- Or send /clear: start empty." :"- Or send /clear: start empty (the awt brief is added back when AWT_DIR is set).",
     ];
+  if (reason) lines.splice(1, 0, reason);
   const tag = card ? "\n" + cardLine(card) : "";
   if (held) {
     lines.unshift(notDone);
     // The card line must survive the 600-character limit: drop option lines from the end to make room.
-    while (lines.length > 3 && (lines.join("\n") + tag).length > 600) lines.pop();
+    while (lines.length > (reason ? 4 : 3) && (lines.join("\n") + tag).length > 600) lines.pop();
   }
+  while (reason && lines.length > 3 && (lines.join("\n") + tag).length > 600) lines.pop();
   const base = lines.join("\n");
   const flat = String(prompt ?? "").replace(/\s+/g, " ").trim();
   // The echo (J3.4: the block erases the prompt from the input) is the longest of 60, 40 or 20 characters that still fits.
@@ -166,14 +173,15 @@ async function guard(input, env, cfg, home) {
   record(home, { agent, event: "guard_block", tokens }, { now, log: quiet });
   const idleS = Math.floor((now - last.at) / 1000);
   // R44: the card carries the prompt (mode 0600, never history). A card that cannot be written leaves a plain block (R33).
-  let card = null;
+  let card = null, why = null;
+  try { why = whyMissed(home, cfg, agent, last.at, ttlS, now); } catch {} // R61
   try {
-    const auto = cfg.coldChoice === "checkpoint";
+    const auto = cfg.coldChoice === "checkpoint" || cfg.coldChoice === "compact";
     const awt = !!env.AWT_DIR && isDir(env.AWT_DIR);
-    card = { v: 1, cardId: randomBytes(8).toString("hex"), agentId: agent, sessionId: input.session_id, lastAssistantUuid: last.uuid, prompt, createdAt: now, model: last.model ?? null, tokens, idleMs: idleS * 1000, awt, auto, est: await estimates({ tokens, ttlS, model: last.model, cfg, prompt, env }) };
+    card = { v: 1, cardId: randomBytes(8).toString("hex"), agentId: agent, sessionId: input.session_id, lastAssistantUuid: last.uuid, prompt, createdAt: now, model: last.model ?? null, tokens, idleMs: idleS * 1000, awt, auto, ...(cfg.coldChoice === "compact" ? { then: "compact" } : {}), ...(why ? { why } : {}), est: await estimates({ tokens, ttlS, model: last.model, cfg, prompt, env }) };
     writeCard(home, card);
   } catch { card = null; }
-  return { code: 2, stdout: "", stderr: blockMessage({ idleS, ttlS, tokens, model: last.model, cfg, prompt, card }) + "\n" };
+  return { code: 2, stdout: "", stderr: blockMessage({ idleS, ttlS, tokens, model: last.model, cfg, prompt, card, why }) + "\n" };
 }
 
 /** R57: after a compaction that followed a pcic checkpoint, say the checkpoint is over. The marker is used once and expires after 10 min. */

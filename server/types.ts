@@ -3,7 +3,7 @@ export interface Config {
   checkpoint: "awt" | "off"; precompact: boolean; precompactExtra: string; includeSubagents: boolean; exclude: string[];
   maxConcurrent: number; staggerSeconds: number; maxJobsPerHour: number; checkpointTimeoutSeconds: number; compactTimeoutSeconds: number;
   pauseMinutes: number; sweepSeconds: number; sendMode: "auto" | "plugin" | "cli"; paseoBin: string;
-  coldChoice: "ask" | "resume" | "checkpoint"; freshContextTokens: number; markerSeconds: number;
+  coldChoice: "ask" | "resume" | "checkpoint" | "compact"; compactAfterWake: boolean; freshContextTokens: number; markerSeconds: number;
   prices: Record<string, unknown> | null;
   ownerActiveHours: number;
 }

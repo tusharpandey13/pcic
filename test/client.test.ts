@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { cardLine } from "../server/card.mjs";
-import { COLD_MARK, TEXT_TYPES, cardDataSchema, rowDataSchema, findCard, itemText, parseCardLine, transformText, transformItem, pcicMessageId, autoNote, msgId, transformerId, PASEO_ID, CARD_KIND, viewModel, resultText, pendingText, fmtUsd } from "../shared/cold-card.js";
+import { COLD_MARK, TEXT_TYPES, cardDataSchema, rowDataSchema, findCard, itemText, parseCardLine, transformText, transformItem, pcicMessageId, autoNote, msgId, transformerId, PASEO_ID, CARD_KIND, viewModel, resultText, pendingText, fmtUsd, compactNote, statusRpc } from "../shared/cold-card.js";
 
 const card = { cardId: "0123456789abcdef", idleMs: 48_840_000, tokens: 132_000, awt: true, auto: false, est: { resume: 0.33, compact: 0.2, checkpoint: 0.0123 } };
 const line = cardLine(card);
@@ -42,7 +42,7 @@ test("T38 every transformer id and the renderer kind pass Paseo's id check (an i
 });
 
 // T39 (R46): the pure view logic
-test("T39 header and options with awt: five radio options in the design's order, prices from the card", () => {
+test("T39 header and options with awt: six radio options in order, prices from the card", () => {
   const v = viewModel(parseCardLine(line)!);
   assert.equal(v.header, "Cache expired 814 min ago. Context: 132K tokens."); assert.equal(v.auto, null);
   assert.deepEqual(v.options.map((o) => [o.choice, o.always, o.label]), [
@@ -51,12 +51,33 @@ test("T39 header and options with awt: five radio options in the design's order,
     ["compact", false, "Compact, then send ~$0.20"],
     ["resume", true, "Resume full context (don't ask again)"],
     ["checkpoint", true, "Continue from checkpoint (don't ask again)"],
+    ["compact", true, "Compact, then send (don't ask again)"],
   ]);
-  assert.equal(new Set(v.options.map((o) => o.id)).size, 5);
+  assert.equal(new Set(v.options.map((o) => o.id)).size, 6);
+});
+// T70 (R59, R60, R61): the client side
+test("T70 (R60) the quiet row of an auto compact card: what it says for each answer of the server", () => {
+  const d = parseCardLine(cardLine({ ...card, auto: true, then: "compact", est: { resume: 1.82, compact: 0.96, checkpoint: 0.22 } }))!;
+  assert.deepEqual([d.auto, d.autoCompact], [true, true]); assert.ok(rowDataSchema.safeParse(d).success);
+  assert.equal(compactNote(d, { state: "pending" }).text, "pcic · compacting first, then sending your message"); assert.equal(compactNote(d, { state: "pending" }).done, false);
+  assert.equal(compactNote(d, { state: "sent" }).text, "pcic · compacted first, then sent your message · saved about $0.86 (about $0.96 instead of $1.82 for the full context)");
+  assert.equal(compactNote(d, { state: "sent_full" }).text, "pcic · could not compact, so it sent your message with the full context");
+  assert.equal(compactNote(d, { state: "sent_asis" }).text, "pcic · sent your message with the full context, without compacting (you were active)");
+  assert.deepEqual(compactNote(d, { state: "not_sent", message: "ZQX-PROMPT go" }), { text: "pcic · your message was not sent. Copy it from here and send it again:", message: "ZQX-PROMPT go", done: true });
+  for (const s of [null, { state: "unknown" as const }]) assert.equal(compactNote(d, s).text, "pcic · set to compact first, then send your message");
+  const nul = parseCardLine(cardLine({ ...card, auto: true, then: "compact", est: {} }))!;
+  assert.equal(compactNote(nul, { state: "sent" }).text, "pcic · compacted first, then sent your message");
+  assert.deepEqual(viewModel(d).options, []);
+  assert.equal(statusRpc.input.safeParse({ cardId: card.cardId }).success, true); assert.equal(statusRpc.output.safeParse({ state: "lost" }).success, false);
+});
+test("T70 (R61) the card says why when pcic knows it, and nothing when it does not", () => {
+  assert.equal(viewModel(parseCardLine(cardLine({ ...card, why: "busy" }))!).why, "pcic's timer missed: the agent was busy.");
+  assert.equal(viewModel(parseCardLine(line)!).why, null);
+  assert.equal(parseCardLine(cardLine({ ...card, why: "gremlins" })), null);
 });
 test("T39 without awt: Start fresh, no always-checkpoint; unknown prices leave the figure out", () => {
   const v = viewModel(parseCardLine(cardLine({ ...card, awt: false, est: {} }))!);
-  assert.deepEqual(v.options.map((o) => o.label), ["Resume full context", "Start fresh (new session: your message only)", "Compact, then send", "Resume full context (don't ask again)"]);
+  assert.deepEqual(v.options.map((o) => o.label), ["Resume full context", "Start fresh (new session: your message only)", "Compact, then send", "Resume full context (don't ask again)", "Compact, then send (don't ask again)"]);
   assert.equal(fmtUsd(0.0004), " ~$0.0004"); assert.equal(fmtUsd(0.2), " ~$0.20"); assert.equal(fmtUsd(null), "");
 });
 test("T45 R51 auto card: one quiet row with the saving, no options", () => {

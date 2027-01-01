@@ -78,6 +78,20 @@ test("T45 R48 coldChoice checkpoint without an awt record: the guard passes as r
   assert.equal(r.code, 0); assert.equal(cardsOf(t).length, 0);
   assert.deepEqual(historyOf(t).map((h) => [h.event, h.choice]), [["guard_pass_setting", "resume_no_awt"]]); t.cleanup();
 });
+// T64 (R59): the guard side of coldChoice compact
+test("T64 (R59) coldChoice compact: the guard blocks once and writes an auto card that asks for a compaction; no awt record is needed", async () => {
+  const t = tmp(); writeConfig(t, { coldChoice: "compact" }); const p = cold(t); const r = await run(t, p, "ZQX-PROMPT go");
+  assert.equal(r.code, 2); const c = readJsonFile(join(t.home, "cards", cardsOf(t)[0])); assert.deepEqual([c.auto, c.then, c.awt, c.prompt], [true, "compact", false, "ZQX-PROMPT go"]);
+  assert.match(r.stderr, /pcic is compacting first, then sends your message itself \(your setting\)\. To be asked instead: pcic config coldChoice ask/);
+  assert.match(r.stderr, /auto=compact\]\s*$/); assert.ok(r.stderr.trimEnd().length <= 600);
+  const tag = parseCardLine(r.stderr.trimEnd().split("\n").pop() as string); assert.deepEqual([tag?.auto, tag?.autoCompact], [true, true]);
+  assert.equal((await run(t, p, "ZQX-PROMPT go")).code, 0); assert.equal(cardsOf(t).length, 1); t.cleanup(); // the marker passes the resend
+});
+test("T64 (R59) with ownerActiveHours a held text says pcic does not compact when a person is active by then, and stays within 600", async () => {
+  const t = tmp(); writeConfig(t, { coldChoice: "compact", ownerActiveHours: 3 }); const r = await run(t, cold(t), "[agent] ZQX-PROMPT a script asks");
+  assert.equal(r.code, 2); assert.match(r.stderr, /NOTHING FINISHED/); assert.match(r.stderr, /\(no compaction if you are active by then\)/); assert.match(r.stderr, /auto=compact\]\s*$/);
+  assert.ok(r.stderr.trimEnd().length <= 600, String(r.stderr.length)); t.cleanup();
+});
 test("T41 the setting is validated: an unknown coldChoice means ask", async () => {
   const t = tmp(); writeConfig(t, { coldChoice: "always" }); const r = await run(t, cold(t), "x"); assert.equal(r.code, 2); assert.match(r.stderr, /Send the same message again/); t.cleanup();
 });

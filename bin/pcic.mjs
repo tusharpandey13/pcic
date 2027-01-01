@@ -92,6 +92,8 @@ function install(uninstall) {
   console.log(`hooks: ${res}, ${what}: ${file}${backup ? `\nbackup: ${backup}` : ""}${awtClear && !uninstall ? "\nSessionStart clear brief provided by awt; pcic adds none" : ""}`);
 }
 
+const COLD_MEANS = { ask: "a cold return is held and you choose", resume: "a cold return is not held", checkpoint: "a cold return continues from the awt checkpoint by itself", compact: "a cold return is compacted, then sent by itself" };
+
 function doctor(env = process.env) {
   const problems = [];
   const ok = (m) => console.log(`ok   ${m}`);
@@ -111,8 +113,9 @@ function doctor(env = process.env) {
   const p = existsSync(join(home, "pause.json")) ? readJson(join(home, "pause.json")) : undefined;
   p === undefined || (p && Number.isFinite(p.until)) ? ok("pause state ok") : bad("pause.json is invalid", `delete ${join(home, "pause.json")}`);
   const warns = [];
-  loadConfig(env, (m) => warns.push(m));
+  const cfg = loadConfig(env, (m) => warns.push(m));
   warns.length ? bad(`config: ${warns.join("; ")}`, `edit ${join(home, "config.json")}`) : ok("config valid");
+  ok(`coldChoice ${cfg.coldChoice}: ${COLD_MEANS[cfg.coldChoice]}`);
   let dir = home;
   while (!existsSync(dir) && dirname(dir) !== dir) dir = dirname(dir);
   try { accessSync(dir, constants.W_OK); ok("PCIC_HOME writable"); } catch { bad(`${home} is not writable`, "fix the permissions or set PCIC_HOME"); }
@@ -135,7 +138,7 @@ function configCmd(args, env = process.env) {
   let value = raw;
   try { value = JSON.parse(raw); } catch {}
   const err = setConfigKey(env, key, value);
-  if (err) fail(err, key === "coldChoice" ? "use: pcic config coldChoice ask|resume|checkpoint" : "see SPEC.md, Configuration");
+  if (err) fail(err, key === "coldChoice" ? "use: pcic config coldChoice ask|resume|checkpoint|compact" :"see SPEC.md, Configuration");
   console.log(`${key} = ${JSON.stringify(value)}`);
 }
 

@@ -1,14 +1,41 @@
 // R46: the card. Thin on purpose: every decision (labels, texts, ids) comes from shared/cold-card.ts, which is tested offline.
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Pressable, Text, View } from "react-native";
 import { useRpc, type PluginTimelineItemProps } from "@getpaseo/plugin/client";
-import { chooseRpc, pendingText, resultText, viewModel, type CardData, type NoteData } from "../shared/cold-card";
+import { chooseRpc, compactNote, pendingText, resultText, statusRpc, viewModel, type CardData, type CardState, type NoteData } from "../shared/cold-card";
 
 /** R52: one small grey row (same renderer as the card, a data variant). */
 export function ColdCard({ item, theme }: PluginTimelineItemProps<CardData | NoteData>) {
   const data = item.data;
   if ("note" in data) return <View style={{ paddingVertical: 4, paddingHorizontal: 12 }}><Text style={{ color: theme.colors.foregroundMuted, fontSize: 13 }}>{data.note}</Text></View>;
-  return <Card data={data} theme={theme} />;
+  return data.autoCompact ? <CompactRow data={data} theme={theme} /> : <Card data={data} theme={theme} />;
+}
+
+/** R60: the row of an auto compact card. It asks the server until the message is sent or known not to be. */
+function CompactRow({ data, theme }: { data: CardData; theme: PluginTimelineItemProps<CardData>["theme"] }) {
+  const rpc = useRef(useRpc(statusRpc));
+  const [status, setStatus] = useState<CardState | null>(null);
+  useEffect(() => {
+    let live = true, errors = 0;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const ask = async () => {
+      try {
+        const s = await rpc.current({ cardId: data.cardId });
+        if (!live) return;
+        setStatus(s);
+        if (!compactNote(data, s).done) timer = setTimeout(() => void ask(), 5000);
+      } catch { if (live && ++errors < 3) timer = setTimeout(() => void ask(), 5000); }
+    };
+    void ask();
+    return () => { live = false; if (timer) clearTimeout(timer); };
+  }, [data.cardId]);
+  const note = compactNote(data, status);
+  return (
+    <View style={{ paddingVertical: 4, paddingHorizontal: 12, gap: 4 }}>
+      <Text style={{ color: theme.colors.foregroundMuted, fontSize: 13 }}>{note.text}</Text>
+      {note.message !== null ? <Text selectable style={{ color: theme.colors.foreground, fontSize: 13 }}>{note.message}</Text> : null}
+    </View>
+  );
 }
 
 function Card({ data, theme }: { data: CardData; theme: PluginTimelineItemProps<CardData>["theme"] }) {
@@ -37,6 +64,7 @@ function Card({ data, theme }: { data: CardData; theme: PluginTimelineItemProps<
   return (
     <View style={{ padding: 12, gap: 8, borderRadius: 8, borderWidth: 1, borderColor: c.border, backgroundColor: c.surface1 }}>
       <Text style={{ color: c.foreground, fontWeight: "600" }}>{view.header}</Text>
+      {view.why ? <Text style={{ color: c.foregroundMuted }}>{view.why}</Text> : null}
       {state === "choosing" ? view.options.map((o) => (
         <Pressable key={o.id} accessibilityRole="radio" accessibilityState={{ selected: picked === o.id }} onPress={() => setPicked(o.id)} style={{ flexDirection: "row", gap: 8, alignItems: "center" }}>
           <Text style={{ color: picked === o.id ? c.accent : c.foregroundMuted }}>{picked === o.id ? "(o)" : "( )"}</Text>

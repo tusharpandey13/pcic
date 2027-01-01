@@ -10,11 +10,24 @@ export const PASEO_ID = /^[a-z][a-z0-9-]*$/;
 export const CARD_KIND = "pcic-cold-card";
 export const CARD_VERSION = 1;
 
+/** R61: the same sentences as WHY_TEXT in server/common.mjs, which shared/ cannot import (T67 checks they match). */
+export const WHY_TEXT = {
+  asleep: "pcic's timer missed: computer or Paseo was off or asleep.",
+  restarted: "pcic's timer missed: Paseo restarted and no chat had run yet.",
+  busy: "pcic's timer missed: the agent was busy.",
+  many: "pcic's timer missed: too many agents at once.",
+  cap: "pcic's timer missed: its hourly compaction limit was reached.",
+  paused: "pcic's timer missed: paused after a limit or sign-in error.",
+  opted_out: "pcic's timer skipped this agent: it is opted out.",
+} as const;
+export type Why = keyof typeof WHY_TEXT;
+
 export const cardDataSchema = z.object({
   cardId: z.string().regex(/^[0-9a-f]{16}$/),
   idleMs: z.number().nonnegative(), tokens: z.number().nonnegative(),
   resume: z.number().nonnegative().nullable(), compact: z.number().nonnegative().nullable(), checkpoint: z.number().nonnegative().nullable(),
   awt: z.boolean(), auto: z.boolean(),
+  autoCompact: z.boolean().optional(), why: z.enum(Object.keys(WHY_TEXT) as [Why, ...Why[]]).optional(),
 });
 export type CardData = z.infer<typeof cardDataSchema>;
 /** R52: the data of the one quiet grey row (same kind and renderer as the card, a data variant). */
@@ -33,14 +46,23 @@ export const chooseRpc = defineRpc({
   output: z.object({ status: z.enum(STATUSES), detail: z.string().optional() }),
 });
 
-const LINE = /^\[pcic-card v1 ([0-9a-f]{16}) idle=(\d+) tokens=(\d+) resume=(-|[\d.]+) compact=(-|[\d.]+) checkpoint=(-|[\d.]+) awt=([01])( auto=1)?\]$/;
+export const CARD_STATES = ["pending", "sent", "sent_full", "sent_asis", "not_sent", "unknown"] as const;
+/** R60: the row of an auto compact card asks what became of the message. */
+export const statusRpc = defineRpc({
+  name: "pcic.card",
+  input: z.object({ cardId: z.string().regex(/^[0-9a-f]{16}$/) }),
+  output: z.object({ state: z.enum(CARD_STATES), message: z.string().optional() }),
+});
+export type CardState = { state: (typeof CARD_STATES)[number]; message?: string };
+
+const LINE = /^\[pcic-card v1 ([0-9a-f]{16}) idle=(\d+) tokens=(\d+) resume=(-|[\d.]+) compact=(-|[\d.]+) checkpoint=(-|[\d.]+) awt=([01])(?: auto=(1|compact))?(?: why=([a-z_]+))?\]$/;
 const usd = (s: string): number | null => (s === "-" ? null : Number(s));
 
 /** Parses one `[pcic-card v1 ...]` line (the format written by server/card.mjs `cardLine`). Null when malformed. */
 export function parseCardLine(line: string): CardData | null {
   const m = LINE.exec(line.trim());
   if (!m) return null;
-  const d = { cardId: m[1], idleMs: Number(m[2]), tokens: Number(m[3]), resume: usd(m[4]), compact: usd(m[5]), checkpoint: usd(m[6]), awt: m[7] === "1", auto: !!m[8] };
+  const d = { cardId: m[1], idleMs: Number(m[2]), tokens: Number(m[3]), resume: usd(m[4]), compact: usd(m[5]), checkpoint: usd(m[6]), awt: m[7] === "1", auto: !!m[8], ...(m[8] === "compact" ? { autoCompact: true } : {}), ...(m[9] ? { why: m[9] } : {}) };
   const ok = cardDataSchema.safeParse(d);
   return ok.success ? ok.data : null;
 }
@@ -114,12 +136,27 @@ export function autoNote(d: CardData): string {
   return `${base} · saved about ${dollars(d.resume - d.checkpoint)} (about ${dollars(d.checkpoint)} instead of ${dollars(d.resume)} for the full context)`;
 }
 
+/** R60: the quiet row of an auto compact card, for each state the server reports. Never claims more than it was told. */
+export function compactNote(d: CardData, s: CardState | null): { text: string; message: string | null; done: boolean } {
+  const saved = d.resume === null || d.compact === null || d.resume <= d.compact ? "" : ` · saved about ${dollars(d.resume - d.compact)} (about ${dollars(d.compact)} instead of ${dollars(d.resume)} for the full context)`;
+  const row = (text: string, done = true, message: string | null = null) => ({ text: `pcic · ${text}`, message, done });
+  switch (s?.state) {
+    case "pending": return row("compacting first, then sending your message", false);
+    case "sent": return row(`compacted first, then sent your message${saved}`);
+    case "sent_full": return row("could not compact, so it sent your message with the full context");
+    case "sent_asis": return row("sent your message with the full context, without compacting (you were active)");
+    case "not_sent": return row(s.message === undefined ? "your message was not sent. Send it again." : "your message was not sent. Copy it from here and send it again:", true, s.message ?? null);
+    default: return row("set to compact first, then send your message");
+  }
+}
+
 export interface ViewOption { id: string; choice: Exclude<Choice, "dismiss">; always: boolean; label: string }
-export interface View { header: string; auto: string | null; options: ViewOption[] }
+export interface View { header: string; why: string | null; auto: string | null; options: ViewOption[] }
 
 export function viewModel(d: CardData): View {
   const header = `Cache expired ${fmtIdle(d.idleMs)} ago. Context: ${fmtTokens(d.tokens)} tokens.`;
-  if (d.auto) return { header, auto: autoNote(d), options: [] };
+  const why = d.why ? WHY_TEXT[d.why] : null;
+  if (d.auto) return { header, why, auto: d.autoCompact ? compactNote(d, null).text : autoNote(d), options: [] };
   const o = (choice: ViewOption["choice"], always: boolean, label: string): ViewOption => ({ id: `${choice}${always ? "+always" : ""}`, choice, always, label });
   const options = [
     o("resume", false, `Resume full context${fmtUsd(d.resume)}`),
@@ -127,8 +164,9 @@ export function viewModel(d: CardData): View {
     o("compact", false, `Compact, then send${fmtUsd(d.compact)}`),
     o("resume", true, "Resume full context (don't ask again)"),
     ...(d.awt ? [o("checkpoint", true, "Continue from checkpoint (don't ask again)")] : []),
+    o("compact", true, "Compact, then send (don't ask again)"),
   ];
-  return { header, auto: null, options };
+  return { header, why, auto: null, options };
 }
 
 /** What the row says while the server works. */

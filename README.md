@@ -39,7 +39,11 @@ pcic acts at most once per idle period, only when the agent is idle, only when t
 
 ### The cold-return guard and the card
 
-If the timer missed (the Mac was asleep, the daemon was down, or the agent was opted out), the first prompt after the cache expired is blocked once, at no cost. The block is plain text, ending in a machine-readable card line:
+If the timer missed, the first prompt after the cache expired is blocked once, at no cost.
+
+**Why a timer can miss.** A job can start only in a short window, from 55 to 57 minutes after the agent's last turn. It misses when the computer or Paseo is off or asleep at that time, when Paseo restarted and no chat has run since, when the agent is still busy, when too many agents are due at once or the hourly limit is reached, while pcic is paused after a rate or sign-in error, or when the agent is opted out. If the computer wakes with at least a minute of cache left, the job still runs. When pcic knows why it missed, the block and the card say so in one sentence.
+
+The block is plain text, ending in a machine-readable card line:
 
 ```
 pcic: this agent's prompt cache has likely expired (idle 2h14m; cache lasts 1h). Context about 182K tokens.
@@ -62,6 +66,7 @@ Cache expired 134 min ago. Context: 182K tokens.
 ( ) Compact, then send ~$0.55
 ( ) Resume full context (don't ask again)
 ( ) Continue from checkpoint (don't ask again)
+( ) Compact, then send (don't ask again)
 [Dismiss] [Submit]
 ```
 
@@ -74,6 +79,8 @@ Your blocked prompt is kept in a file in the state dir (`cards/`, mode 0600, del
 
 pcic sends these only when the agent is idle (a running agent answers "busy" and you can choose again), and a card answers once. Estimates are rough: the checkpoint figure assumes a fresh session starts with `freshContextTokens` tokens (20,000) at the write price.
 
+**Compact and send without being asked:** pick `Compact, then send (don't ask again)` on a card, or run `node bin/pcic.mjs config coldChoice compact`. From then on pcic blocks a cold message once, runs `/compact` and sends your message itself, with no click and no awt needed; a small grey row says so and about what it saved. Your message is not lost: if the compaction fails, it is sent with the full context instead. Only if it cannot be sent at all (the send fails too, or the agent stays busy for 10 minutes) does the row say so and show the message to copy.
+
 "Don't ask again" saves `coldChoice` in `config.json`:
 
 | `coldChoice` | What the guard does |
@@ -81,6 +88,7 @@ pcic sends these only when the agent is idle (a running agent answers "busy" and
 | `"ask"` (default) | Blocks once and shows the card |
 | `"resume"` | Lets the prompt through (no block) |
 | `"checkpoint"` | Blocks once, then pcic runs `/clear` and sends your prompt itself; the card shows a plain row saying so |
+| `"compact"` | Blocks once, then pcic runs `/compact` and sends your prompt itself; the card shows a plain row saying so |
 
 Change it back with `node bin/pcic.mjs config coldChoice ask`. Without the client entry (an older app, or a plugin installed without it) you see the plain text above and the three ways out still work. Whether the card renders for a locally installed plugin is checked live, not yet verified (SPEC V11, V13).
 
@@ -92,7 +100,7 @@ If you step away for an hour or two and come back, a `/clear` or a held message 
 node bin/pcic.mjs config ownerActiveHours 3
 ```
 
-For three hours after your last message to any agent on this host, pcic clears nothing and delivers cold messages as they are. The idle job compacts only agents at 200K tokens or more. A message counts as yours unless Paseo marks it as an agent's, a notice or a schedule, or it starts with `[agent]`, `[pcic`, `<task-notification` or `<system-reminder`, or is `/clear` or `/compact` (other slash commands count); so a script or a Claude Code loop that sends bare text also counts. The key needs the hooks from `pcic install`. With the window set, a message pcic does hold back (you have been away longer) starts with `pcic: NOTHING FINISHED`, because Paseo tells a parent agent that the turn finished. The default, `0`, turns all of this off.
+For three hours after your last message to any agent on this host, pcic clears nothing, compacts no cold message and delivers cold messages as they are. The idle job compacts only agents at 200K tokens or more. A message counts as yours unless Paseo marks it as an agent's, a notice or a schedule, or it starts with `[agent]`, `[pcic`, `<task-notification` or `<system-reminder`, or is `/clear` or `/compact` (other slash commands count); so a script or a Claude Code loop that sends bare text also counts. The key needs the hooks from `pcic install`. With the window set, a message pcic does hold back (you have been away longer) starts with `pcic: NOTHING FINISHED`, because Paseo tells a parent agent that the turn finished. The default, `0`, turns all of this off.
 
 What it costs, as an estimate from the price table for `opus-5-5`, for two agents at 150K tokens and three pauses of one to three hours in a day:
 
@@ -117,7 +125,7 @@ Pauses under an hour cost the same either way: the cache is still warm.
 | CLI (`bin/pcic.mjs`) | your shell | `install [--uninstall]`, `doctor`, `config <key> [value]`, `hook <event>` |
 | awt | unchanged | Holds the task record; its own `SessionStart` `compact` hook re-injects the brief |
 
-The hooks act only when `PASEO_AGENT_ID` is set, so terminal Claude Code sessions are left to native idle compaction. The full contract is [SPEC.md](SPEC.md), rules R1 to R43.
+The hooks act only when `PASEO_AGENT_ID` is set, so terminal Claude Code sessions are left to native idle compaction. The full contract is [SPEC.md](SPEC.md), rules R1 to R63.
 
 ## Install
 
@@ -163,7 +171,8 @@ State lives in `PCIC_HOME`, default `${XDG_DATA_HOME:-~/.local/share}/pcic`. Set
 | `sweepSeconds` | `30` | Sweeper period |
 | `sendMode` | `"auto"` | `"auto"` or `"plugin"` (both send through the plugin), or `"cli"` (manual fallback) |
 | `paseoBin` | `"paseo"` | CLI used by the fallback send mode |
-| `coldChoice` | `"ask"` | `"ask"` (the card), `"resume"` (no block) or `"checkpoint"` (`/clear` and your prompt, automatically) |
+| `coldChoice` | `"ask"` | `"ask"` (the card), `"resume"` (no block), `"checkpoint"` (`/clear` and your prompt, automatically) or `"compact"` (`/compact` and your prompt, automatically) |
+| `compactAfterWake` | `false` | When the computer slept through an expiry, compact on wake anyway: the 3 most recently used agents at most, none older than 12 hours. It reads each context at the full price, also for agents you never return to |
 | `freshContextTokens` | `20000` | Tokens a fresh session starts with; used only for the card's checkpoint estimate |
 | `markerSeconds` | `600` | After a block, how long sending again passes with full context |
 | `prices` | `null` | Your own $/M prices, keyed by a substring of the model id: `{"input", "write5m", "write1h", "read", "output"}`. Used only for the guard's estimate |
@@ -200,7 +209,7 @@ rm -rf "${PCIC_HOME:-${XDG_DATA_HOME:-$HOME/.local/share}/pcic}"   # optional: s
 
 **Can it interrupt me?** pcic sends only when the agent is idle, re-checked in the same tick as the send. If you start a turn during a job, the job stops and sends nothing more. A narrow race remains between the check and the send; when a turn of yours starts within 2 s of a pcic send, `history.jsonl` records `race`.
 
-**What if the Mac sleeps through the window?** The job is skipped once its deadline passes, and the guard catches your first message instead.
+**What if the Mac sleeps through the window?** If it wakes with at least a minute of cache left, the job still runs. Later than that, the job is skipped and the guard catches your first message instead. With `compactAfterWake` set, pcic compacts on wake instead, at the full price.
 
 **What happens after a daemon restart?** Paseo 0.16.1 gives a plugin no start event and no client at load, so pcic starts working at the first agent event after the restart (an agent opens, finishes a turn, or asks for a permission). Until then no idle compaction runs. The cold-return guard is a Claude Code hook and works regardless: an agent that went cold meanwhile is blocked once on your next prompt, with the three ways out.
 

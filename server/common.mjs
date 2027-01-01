@@ -29,7 +29,8 @@ export const SCHEMA = {
   maxJobsPerHour: [30, int(0)], checkpointTimeoutSeconds: [300, int(1)], compactTimeoutSeconds: [300, int(1)],
   pauseMinutes: [60, int(1)], sweepSeconds: [30, int(1)], sendMode: ["auto", (v) => ["auto", "plugin", "cli"].includes(v)],
   paseoBin: ["paseo", (v) => str(v) && v.length > 0],
-  coldChoice: ["ask", (v) => v === "ask" || v === "resume" || v === "checkpoint"], freshContextTokens: [20000, int(0)], markerSeconds: [600, int(0)],
+  coldChoice: ["ask", (v) => ["ask", "resume", "checkpoint", "compact"].includes(v)], freshContextTokens: [20000, int(0)], markerSeconds: [600, int(0)],
+  compactAfterWake: [false, bool],
   // $/M tokens per model family, from the Anthropic pricing page (18-Nov-2026). Matched by regex on the model id, first hit wins.
   prices: [null, (v) => v === null || (typeof v === "object" && !Array.isArray(v))],
   ownerActiveHours: [0, (v) => num(v) !== null],
@@ -125,6 +126,61 @@ export function ownerActive(home, cfg, now) {
   if (!(cfg.ownerActiveHours > 0)) return false;
   const at = num(readJson(ownerFile(home))?.at);
   return at !== null && Math.abs(now - at) < cfg.ownerActiveHours * 3600e3;
+}
+
+// ---- why the timer missed (R61) --------------------------------------------------------------
+/** The sentence for each cause pcic can know; shared/cold-card.ts must stay in step (T67 checks it). */
+export const WHY_TEXT = {
+  asleep: "pcic's timer missed: computer or Paseo was off or asleep.",
+  restarted: "pcic's timer missed: Paseo restarted and no chat had run yet.",
+  busy: "pcic's timer missed: the agent was busy.",
+  many: "pcic's timer missed: too many agents at once.",
+  cap: "pcic's timer missed: its hourly compaction limit was reached.",
+  paused: "pcic's timer missed: paused after a limit or sign-in error.",
+  opted_out: "pcic's timer skipped this agent: it is opted out.",
+};
+const aliveFile = (home) => join(home, "alive.json");
+const whyFile = (home, id) => join(home, "why", `${safeName(id)}.json`);
+/** A pause between two timer ticks longer than this means the timer did not run. */
+const gapMs = (cfg) => 3 * cfg.sweepSeconds * 1000;
+
+/**
+ * The plugin's timer calls this on every tick. It remembers the time and the last 20 stretches in which the timer could not work:
+ * it did not tick (off or asleep), or it had no Paseo client yet (`ready` false, kind `restart`).
+ */
+export function tick(home, cfg, now, ready = true) {
+  const a = readJson(aliveFile(home));
+  const last = num(a?.at);
+  const gaps = Array.isArray(a?.gaps) ? a.gaps : [];
+  if (last !== null && now - last > gapMs(cfg)) gaps.push({ from: last, to: now });
+  let blind = num(a?.blind);
+  if (!ready) blind ??= last ?? now;
+  else if (blind !== null) { if (now - blind > gapMs(cfg)) gaps.push({ from: blind, to: now, kind: "restart" }); blind = null; }
+  atomicWrite(aliveFile(home), JSON.stringify({ at: now, ...(blind === null ? {} : { blind }), gaps: gaps.slice(-20) }));
+}
+
+/**
+ * The stretch in which the timer could not work and in which the job's deadline passed, after the turn ended (`anchor`).
+ * Counts a stretch that is still open. Null when there is none.
+ */
+export function sleptThrough(home, cfg, now, { anchor, deadline }) {
+  const a = readJson(aliveFile(home));
+  const last = num(a?.at);
+  const gaps = Array.isArray(a?.gaps) ? [...a.gaps] : [];
+  if (last !== null && now - last > gapMs(cfg)) gaps.push({ from: last, to: now });
+  if (num(a?.blind) !== null) gaps.push({ from: a.blind, to: now, kind: "restart" });
+  return gaps.find((g) => g && g.from >= anchor - gapMs(cfg) && g.from < deadline && g.to > deadline) ?? null;
+}
+
+/** The scheduler notes why an idle period got no compaction; `reason` null means a cause with no sentence. A failed write changes nothing. */
+export function noteWhy(home, id, anchor, reason) { try { atomicWrite(whyFile(home, id), JSON.stringify({ anchor, reason })); } catch {} }
+
+/** The cause for the idle period that started with the assistant entry at `lastAt`, or null when pcic does not know it. */
+export function whyMissed(home, cfg, id, lastAt, ttlS, now) {
+  const w = readJson(whyFile(home, id));
+  if (num(w?.anchor) !== null && w.anchor >= lastAt - 5000) return Object.hasOwn(WHY_TEXT, w.reason) ? w.reason : null;
+  const gap = sleptThrough(home, cfg, now, { anchor: lastAt, deadline: lastAt + ttlS * 1000 - cfg.lateGraceSeconds * 1000 });
+  return gap ? (gap.kind === "restart" ? "restarted" : "asleep") : null;
 }
 
 /** Temp file in the same directory, then rename. */

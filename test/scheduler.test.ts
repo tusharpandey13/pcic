@@ -4,7 +4,9 @@ import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "n
 import { join } from "node:path";
 import { createPcic } from "../server/scheduler.js";
 import { CHECKPOINT_TEXT } from "../server/types.js";
-import { MIN, T0, agentPayload, asst, historyOf, idleAgent, readJsonFile, rig, settle, writeConfig, type Rig } from "./harness.js";
+import { MIN, T0, agentPayload, asst, historyOf, hook, idleAgent, readJsonFile, rig, settle, writeConfig, type Rig } from "./harness.js";
+import { WHY_TEXT as HOOK_WHY_TEXT } from "../server/common.mjs";
+import { WHY_TEXT, parseCardLine } from "../shared/cold-card.js";
 
 const DUE = 3300_000, DEADLINE = 3420_000; // idle 55 min; deadline = 60 min - 180 s
 const events = (r: Rig, id?: string) => historyOf(r.t).filter((h) => !id || h.agent === id).map((h) => (h.reason ? `${h.event}:${h.reason}` : h.event));
@@ -90,14 +92,86 @@ test("T7 (a) normal advance runs at due; (c) due+30s still runs", async () => {
   const r = rig(); await idleAgent(r, "a"); r.clock.set(T0 + DUE - 10_000); await r.sweep(); await r.run(); assert.deepEqual(r.paseo.sent, []);
   r.clock.set(T0 + DUE + 30_000); await r.sweep(); await r.run(); assert.equal(texts(r).length, 2); r.cleanup();
 });
-test("T7/C3 (b) a jump from due-10s to deadline+1s (sleep) skips late and never sends", async () => {
-  const r = rig(); await idleAgent(r, "a"); r.clock.set(T0 + DUE - 10_000); await r.sweep(); r.clock.set(T0 + DEADLINE + 1000); await r.sweep(); await r.run();
+test("T7/C3 (b) a jump from due-10s to the last minute of the cache (sleep) skips late and never sends", async () => {
+  const r = rig(); await idleAgent(r, "a"); r.clock.set(T0 + DUE - 10_000); await r.sweep(); r.clock.set(T0 + 3541_000); await r.sweep(); await r.run();
   assert.deepEqual(r.paseo.sent, []); assert.deepEqual(events(r, "a"), ["skipped:late"]); r.cleanup();
 });
 test("T7/C4 (d) a 2 h backwards jump clamps the anchor; no job before the new due; one terminal event per anchor after a forward jump", async () => {
   const r = rig(); await idleAgent(r, "a"); r.clock.set(T0 - 2 * 3600e3); await r.sweep(); assert.equal(r.pcic.state("a")!.anchor, T0 - 2 * 3600e3);
   await r.run(); assert.deepEqual(r.paseo.sent, []);
   r.clock.set(T0 + 3 * 3600e3); await r.sweep(); await r.run(); assert.deepEqual(events(r, "a"), ["skipped:late"]); await r.sweep(); assert.deepEqual(events(r, "a"), ["skipped:late"]); r.cleanup();
+});
+
+// ---- T67 (R61): why the timer missed ----------------------------------------------------------------
+const ID = "agt_0001";
+const LATER = T0 + 2 * 3600e3;
+/** The guard, run on the same state dir as the plugin, two hours after the last turn. */
+const blocked = (r: Rig) => hook("UserPromptSubmit", { session_id: `sid-${ID}`, transcript_path: join(r.t.dir, `${ID}.jsonl`), prompt: "ZQX-PROMPT go" }, { ...r.t.env, PCIC_NOW: String(LATER) });
+const whyOf = async (r: Rig) => { const x = await blocked(r); assert.equal(x.code, 2); assert.ok(x.stderr.trimEnd().length <= 600, String(x.stderr.length)); return { text: x.stderr, why: parseCardLine(x.stderr.trimEnd().split("\n").pop() as string)?.why }; };
+
+test("T67 (R61) the timer was off over the whole window: the block and the card say so", async () => {
+  const r = rig(); await idleAgent(r, ID); r.clock.set(T0 + DUE - 10_000); await r.sweep(); r.clock.set(LATER); await r.sweep(); await r.run();
+  const x = await whyOf(r); assert.equal(x.why, "asleep"); assert.match(x.text, /\npcic's timer missed: computer or Paseo was off or asleep\.\n/);
+  assert.match(x.text, /Send the same message again/); r.cleanup();
+});
+test("T67 (R61) the cause the scheduler saw: busy, hourly cap, paused, opted out", async () => {
+  const cases: [string, Record<string, unknown>, (r: Rig) => void][] = [
+    ["busy", {}, (r) => { r.paseo.agents_.get(ID)!.snap.status = "running"; }],
+    ["cap", { maxJobsPerHour: 0 }, () => {}],
+    ["paused", {}, (r) => { writeFileSync(join(r.t.home, "pause.json"), JSON.stringify({ until: LATER + 1, reason: "rate_limit" })); }],
+    ["opted_out", {}, (r) => { r.paseo.agents_.get(ID)!.snap.labels = { pcic: "off" }; }],
+  ];
+  for (const [why, cfg, arrange] of cases) {
+    const r = rig({ cfg }); await idleAgent(r, ID); arrange(r); await goDue(r);
+    const x = await whyOf(r); assert.equal(x.why, why); assert.ok(x.text.includes(WHY_TEXT[why as keyof typeof WHY_TEXT]), why); r.cleanup();
+  }
+});
+test("T67 (R61) after a restart with no chat running, pcic has no client yet: that is the cause it gives", async () => {
+  const r = rig(); await idleAgent(r, ID); r.clock.set(T0 + 1000); await r.sweep(); r.pcic.cleanup();
+  const again = createPcic({ env: r.t.env, now: r.clock.now, timer: r.clock.timer, log: () => {} });
+  for (let at = T0 + 31_000; at < T0 + DEADLINE + 120_000; at += 60_000) { r.clock.set(at); await again.sweep(); }
+  assert.equal((await whyOf(r)).why, "restarted"); again.cleanup(); r.t.cleanup();
+});
+test("T67 (R61) unknown means nothing is said: no sweep ever ran, or the skip has no cause to name", async () => {
+  const r = rig(); await idleAgent(r, ID); const x = await whyOf(r); assert.equal(x.why, undefined); assert.ok(!x.text.includes("timer")); r.cleanup();
+  const r2 = rig(); await idleAgent(r2, ID); r2.paseo.agents_.get(ID)!.snap.lastUsage = { contextWindowUsedTokens: 5000 }; r2.writeSession(ID, { contextTokens: 5000 }); await goDue(r2);
+  r2.clock.set(LATER); await r2.sweep(); assert.equal((await whyOf(r2)).why, undefined); r2.cleanup();
+  const r3 = rig(); await idleAgent(r3, ID); r3.paseo.refreshThrows = true; await goDue(r3); assert.equal((await whyOf(r3)).why, undefined, "an agent pcic cannot read is not called busy"); r3.cleanup();
+});
+test("T67 (R61) a job still waiting for a slot at its deadline: too many agents at once", async () => {
+  const r = rig({ cfg: { staggerSeconds: 1000 } }); await idleAgent(r, "a"); await idleAgent(r, "b");
+  for (let at = T0 + DUE + 1000; at < T0 + DEADLINE + 90_000; at += 60_000) { r.clock.set(at); await r.sweep(); await r.run(); }
+  assert.ok(events(r, "b").includes("skipped:late"), events(r, "b").join()); assert.equal(readJsonFile(join(r.t.home, "why", "b.json")).reason, "many"); r.cleanup();
+});
+test("T67 (R61) the hook and the client use the same sentences", () => {
+  assert.deepEqual(WHY_TEXT, HOOK_WHY_TEXT);
+});
+
+// ---- T68, T69 (R62, R63): waking up -------------------------------------------------------------------
+test("T68 (R62) awake again at 58 minutes, with a minute or more of cache left: the job still runs", async () => {
+  const r = rig(); await idleAgent(r, "a"); r.clock.set(T0 + DUE - 10_000); await r.sweep(); r.clock.set(T0 + 58 * MIN); await r.sweep(); await r.run();
+  assert.deepEqual(texts(r), [CHECKPOINT_TEXT, "/compact"]); assert.deepEqual(events(r, "a"), ["scheduled", "checkpoint_ok", "compacted"]); r.cleanup();
+});
+/** Agents whose last turns ended a minute apart (agt 0 the latest); the computer then sleeps until `wakeAt`. */
+async function slept(cfg: Record<string, unknown>, n: number, wakeAt: number, before: (r: Rig) => void = () => {}) {
+  const r = rig({ cfg: { checkpoint: "off", ...cfg } });
+  for (let i = n - 1; i >= 0; i--) { r.paseo.add(`c${i}`); await r.pcic.start(r.paseo); await r.turn(`c${i}`, { record: { lastAssistantAt: T0 - i * MIN } }); }
+  await r.sweep(); before(r); r.clock.set(wakeAt); for (let k = 0; k < 3; k++) { await r.sweep(); await r.run(); }
+  return r;
+}
+const compacted = (r: Rig) => r.paseo.sent.map((s) => s.id).sort();
+test("T69 (R63) compactAfterWake is off by default: agents that went cold are only skipped", async () => {
+  const r = await slept({}, 2, T0 + 3 * 3600e3); assert.deepEqual(r.paseo.sent, []); assert.deepEqual(events(r, "c0"), ["skipped:late"]); r.cleanup();
+});
+test("T69 (R63) compactAfterWake compacts the three most recently used; the usual limits hold", async () => {
+  const r = await slept({ compactAfterWake: true }, 5, T0 + 3 * 3600e3);
+  assert.deepEqual(compacted(r), ["c0", "c1", "c2"]); assert.ok(events(r, "c0").includes("scheduled:wake")); assert.deepEqual(events(r, "c3"), ["skipped:late"]); r.cleanup();
+  const busy = await slept({ compactAfterWake: true }, 5, T0 + 3 * 3600e3, (x) => { x.paseo.agents_.get("c0")!.snap.status = "running"; });
+  assert.deepEqual(compacted(busy), ["c1", "c2", "c3"]); assert.deepEqual(events(busy, "c0"), ["skipped:not_idle"]); busy.cleanup();
+  const capped = await slept({ compactAfterWake: true, maxJobsPerHour: 1 }, 3, T0 + 3 * 3600e3); assert.equal(capped.paseo.sent.length, 1); capped.cleanup();
+});
+test("T69 (R63) compactAfterWake leaves an agent whose last turn is over 12 hours old", async () => {
+  const r = await slept({ compactAfterWake: true }, 2, T0 + 13 * 3600e3); assert.deepEqual(r.paseo.sent, []); r.cleanup();
 });
 
 // ---- T8 (R10) --------------------------------------------------------------------------------------

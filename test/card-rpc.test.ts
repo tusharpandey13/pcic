@@ -1,7 +1,8 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { existsSync, readFileSync, readdirSync, statSync } from "node:fs";
+import { existsSync, readFileSync, readdirSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { createPcic } from "../server/scheduler.js";
 import { T0, historyOf, idleAgent, readJsonFile, rig, settle, type Rig } from "./harness.js";
 import { CHECKPOINT_TEXT } from "../server/types.js";
 import { DUE_ } from "./send-consts.js";
@@ -81,11 +82,11 @@ test("T49 resume an hour after the block refreshes the marker, so the guard pass
   assert.equal((await choose(r, "resume")).status, "sent");
   assert.deepEqual(readJsonFile(join(r.t.home, "guard", "sid1.json")), { lastAssistantUuid: "a1", at: r.clock.now() }); r.cleanup();
 });
-test("T40 always writes coldChoice, keeps the other keys, and only for resume and checkpoint", async () => {
+test("T40 always writes coldChoice and keeps the other keys, for resume, checkpoint and compact", async () => {
   const r = await setup({ cfg: { guard: true, minContextTokens: 5 } }); mkCard(r);
   await choose(r, "resume", true); assert.deepEqual(readJsonFile(join(r.t.home, "config.json")), { staggerSeconds: 0, minContextTokens: 5, guard: true, coldChoice: "resume" });
   mkCard(r, { cardId: "aaaaaaaaaaaaaaaa" }); await choose(r, "checkpoint", true, "aaaaaaaaaaaaaaaa"); assert.equal(readJsonFile(join(r.t.home, "config.json")).coldChoice, "checkpoint");
-  mkCard(r, { cardId: "bbbbbbbbbbbbbbbb" }); await choose(r, "compact", true, "bbbbbbbbbbbbbbbb"); assert.equal(readJsonFile(join(r.t.home, "config.json")).coldChoice, "checkpoint", "compact is never remembered"); r.cleanup();
+  mkCard(r, { cardId: "bbbbbbbbbbbbbbbb" }); await choose(r, "compact", true, "bbbbbbbbbbbbbbbb"); assert.equal(readJsonFile(join(r.t.home, "config.json")).coldChoice, "compact"); r.cleanup();
 });
 test("T40 a send that fails is reported and logged without the prompt; the leak check: no prompt in history or logs", async () => {
   const r = await setup(); mkCard(r); r.paseo.sendThrows = true;
@@ -148,6 +149,63 @@ test("T41 the cards/ watcher notices a new auto card and acts once", async () =>
   mkCard(r, { auto: true });
   for (let i = 0; i < 100 && sentTexts(r).length < 2; i++) await new Promise((x) => setTimeout(x, 20));
   stop(); assert.deepEqual(sentTexts(r), ["/clear", PROMPT]); r.cleanup();
+});
+
+// T65, T66 (R59, R60): coldChoice compact. Compact, then send; the message is never lost.
+const auto = (r: Rig, over: Record<string, unknown> = {}) => mkCard(r, { auto: true, then: "compact", awt: false, ...over });
+const outcome = (r: Rig) => r.pcic.cardStatus(CARD);
+const events = (r: Rig, event: string) => historyOf(r.t).filter((e) => e.event === event).map((e) => e.reason);
+
+test("T65 (R59) an auto compact card: /compact, then the prompt, once; the used file keeps no prompt once it is sent", async () => {
+  const r = await setup(); auto(r); assert.deepEqual(outcome(r), { state: "pending" });
+  await r.pcic.autoScan(); await r.pcic.autoScan(); await r.sweep();
+  assert.deepEqual(sentTexts(r), ["/compact", PROMPT]); assert.deepEqual(r.paseo.sent.map((s) => s.opts?.messageId), [`pcic-compact-${CARD}`, `pcic-prompt-${CARD}`]);
+  assert.deepEqual(outcome(r), { state: "sent" }); assert.ok(!readFileSync(usedPath(r.t.home, CARD), "utf8").includes("ZQX-PROMPT"));
+  assert.deepEqual(events(r, "card_fallback"), []); r.cleanup();
+});
+test("T65 (R59) the same card seen by two watchers is compacted and sent once", async () => {
+  const r = await setup(); const second = createPcic({ env: r.t.env, now: r.clock.now, timer: r.clock.timer, log: () => {} }); await second.start(r.paseo);
+  auto(r); await Promise.all([r.pcic.autoScan(), second.autoScan(), r.pcic.autoScan()]); await settle();
+  assert.deepEqual(sentTexts(r), ["/compact", PROMPT]); second.cleanup(); r.cleanup();
+});
+test("T66 (R60) a failed, unconfirmed or hung compaction: the prompt goes once with the full context, and history says so", async () => {
+  const r = await setup(); auto(r); r.paseo.runStatus = "error"; await r.pcic.autoScan(); await r.pcic.autoScan();
+  assert.deepEqual(sentTexts(r), ["/compact", PROMPT]); assert.deepEqual(events(r, "card_fallback"), ["compact_error"]); assert.deepEqual(outcome(r), { state: "sent_full" });
+  assert.equal(readJsonFile(join(r.t.home, "guard", "sid1.json")).lastAssistantUuid, "a1", "the guard passes the resent prompt"); r.cleanup();
+  const r2 = await setup({ autoCompact: false }); auto(r2); await r2.pcic.autoScan(); assert.deepEqual(sentTexts(r2), ["/compact", PROMPT]); assert.deepEqual(events(r2, "card_fallback"), ["compact_unverified"]); r2.cleanup();
+  const r3 = await setup(); auto(r3); r3.paseo.runStatus = "never"; const p = r3.pcic.autoScan(); await settle(); await r3.clock.advance(300_000); await p;
+  assert.deepEqual(sentTexts(r3), ["/compact", PROMPT]); assert.deepEqual(events(r3, "card_fallback"), ["compact_timeout"]); r3.cleanup();
+});
+test("T66 (R60) only when that send fails too is the message not sent: the row then gets the message back", async () => {
+  const r = await setup(); auto(r); r.paseo.sendThrows = true; await r.pcic.autoScan(); await r.pcic.autoScan();
+  assert.deepEqual(sentTexts(r), []); assert.deepEqual(outcome(r), { state: "not_sent", message: PROMPT });
+  assert.equal(statSync(usedPath(r.t.home, CARD)).mode & 0o777, 0o600); assert.deepEqual(events(r, "card_failed"), ["send_failed"]);
+  assert.ok(!JSON.stringify(historyOf(r.t)).includes("ZQX-PROMPT") && !r.logs.join().includes("ZQX-PROMPT")); r.cleanup();
+});
+test("T66 (R60) an agent busy for over 10 minutes: nothing is sent, and the row gets the message back", async () => {
+  const r = await setup(); auto(r); r.paseo.agents_.get(ID)!.snap.status = "running";
+  await r.pcic.autoScan(); assert.deepEqual(outcome(r), { state: "pending" });
+  await r.clock.advance(11 * 60e3); assert.deepEqual(outcome(r), { state: "not_sent", message: PROMPT }, "also before any scan takes it");
+  await r.pcic.autoScan(); r.paseo.agents_.get(ID)!.snap.status = "idle"; await r.pcic.autoScan();
+  assert.deepEqual(sentTexts(r), []); assert.deepEqual(outcome(r), { state: "not_sent", message: PROMPT });
+  assert.ok(!existsSync(cardPath(r.t.home, CARD))); assert.deepEqual(events(r, "card_failed"), ["auto_stale"]); r.cleanup();
+});
+test("T66 (R60) busy right after the compaction: the next sweep only sends, without compacting again", async () => {
+  const r = await setup(); auto(r); const snap = r.paseo.agents_.get(ID)!.snap; const end = r.paseo.onTurnEnd;
+  r.paseo.onTurnEnd = async (...x) => { await end(...x); snap.status = "running"; };
+  await r.pcic.autoScan(); assert.deepEqual(sentTexts(r), ["/compact"]); assert.deepEqual(outcome(r), { state: "pending" });
+  snap.status = "idle"; await r.pcic.autoScan(); assert.deepEqual(sentTexts(r), ["/compact", PROMPT]); assert.deepEqual(outcome(r), { state: "sent" }); r.cleanup();
+});
+test("T66 (R60) a run cut off by a restart shows as not sent; an unknown card is unknown", async () => {
+  const r = await setup(); writeCard(r.t.home, { cardId: "ffffffffffffffff", createdAt: r.clock.now() });
+  const used = { v: 1, cardId: CARD, agentId: ID, createdAt: r.clock.now(), auto: true, then: "compact", prompt: PROMPT, usedAt: r.clock.now() };
+  writeFileSync(usedPath(r.t.home, CARD), JSON.stringify(used)); assert.deepEqual(outcome(r), { state: "pending" });
+  await r.clock.advance(11 * 60e3); assert.deepEqual(outcome(r), { state: "not_sent", message: PROMPT });
+  assert.deepEqual(r.pcic.cardStatus("0000000000000000"), { state: "unknown" }); assert.deepEqual(r.pcic.cardStatus("../x"), { state: "unknown" }); r.cleanup();
+});
+test("T66 (R58, R60) while a person is active the message goes out as it is, without /compact", async () => {
+  const r = await setup({ cfg: { ownerActiveHours: 3 } }); writeFileSync(join(r.t.home, "owner.json"), JSON.stringify({ at: r.clock.now() }));
+  auto(r); await r.pcic.autoScan(); assert.deepEqual(sentTexts(r), [PROMPT]); assert.deepEqual(outcome(r), { state: "sent_asis" }); r.cleanup();
 });
 
 // T42 (R49)

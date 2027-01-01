@@ -13,7 +13,7 @@ test("T1 no config file: defaults, no warning", () => {
   assert.deepEqual(w, []); t.cleanup();
 });
 test("T1 every key invalid in turn: default and one warning naming the key", () => {
-  const bad: Record<string, unknown> = { enabled: "yes", ttlSeconds: -1, idleSeconds: 0.5, lateGraceSeconds: "x", minContextTokens: NaN, guard: 1, checkpoint: "maybe", precompact: null, precompactExtra: 5, includeSubagents: "no", exclude: [1], maxConcurrent: 0, staggerSeconds: -3, maxJobsPerHour: "many", checkpointTimeoutSeconds: 0, compactTimeoutSeconds: 0, pauseMinutes: 0, sweepSeconds: 0, sendMode: "smoke", paseoBin: "", coldChoice: "always", freshContextTokens: -1, prices: [], ownerActiveHours: -1 };
+  const bad: Record<string, unknown> = { enabled: "yes", ttlSeconds: -1, idleSeconds: 0.5, lateGraceSeconds: "x", minContextTokens: NaN, guard: 1, checkpoint: "maybe", precompact: null, precompactExtra: 5, includeSubagents: "no", exclude: [1], maxConcurrent: 0, staggerSeconds: -3, maxJobsPerHour: "many", checkpointTimeoutSeconds: 0, compactTimeoutSeconds: 0, pauseMinutes: 0, sweepSeconds: 0, sendMode: "smoke", paseoBin: "", coldChoice: "always", freshContextTokens: -1, prices: [], ownerActiveHours: -1, compactAfterWake: "yes" };
   for (const [k, v] of Object.entries(bad)) {
     const t = tmp(); writeConfig(t, JSON.stringify({ [k]: v }).replace("null", "null")); const w: string[] = [];
     const c = loadConfig(t.env, (m: string) => w.push(m)); const d = loadConfig(tmp().env);
@@ -46,6 +46,11 @@ test("T43 config coldChoice sets the key, keeps the other keys, and the hook obe
   assert.deepEqual(readJsonFile(join(t.home, "config.json")), { guard: true, minContextTokens: 5, coldChoice: "resume" });
   assert.equal((await cli(["config", "coldChoice"], t.env)).stdout.trim(), '"resume"');
   assert.equal((await cli(["config", "coldChoice", "ask"], t.env)).code, 0); assert.equal(loadConfig(t.env).coldChoice, "ask"); t.cleanup();
+});
+test("T64 (R59) config coldChoice accepts compact and refuses compacted; doctor names it", async () => {
+  const t = tmp(); assert.equal((await cli(["config", "coldChoice", "compact"], t.env)).code, 0); assert.equal(loadConfig(t.env).coldChoice, "compact");
+  const r = await cli(["config", "coldChoice", "compacted"], t.env); assert.equal(r.code, 1); assert.match(r.stderr, /ask\|resume\|checkpoint\|compact\n/); assert.equal(loadConfig(t.env).coldChoice, "compact");
+  assert.match((await cli(["doctor"], t.env)).stdout, /coldChoice compact: a cold return is compacted, then sent by itself/); t.cleanup();
 });
 test("T43 config creates the file when missing, parses numbers, and rejects bad keys and values without touching the file", async () => {
   const t = tmp(); const ok = await cli(["config", "freshContextTokens", "30000"], t.env); assert.equal(ok.code, 0); assert.equal(readJsonFile(join(t.home, "config.json")).freshContextTokens, 30000);

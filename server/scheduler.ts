@@ -2,7 +2,7 @@
 import { randomUUID } from "node:crypto";
 import { mkdirSync, statSync, watch, type FSWatcher } from "node:fs";
 import { join } from "node:path";
-import { OWNER_ACTIVE_HARD_TOKENS, loadConfig, num, ownerActive, pcicHome } from "../server/common.mjs";
+import { OWNER_ACTIVE_HARD_TOKENS, loadConfig, noteWhy, num, ownerActive, pcicHome, sleptThrough, tick } from "../server/common.mjs";
 import { MSG_PREFIX } from "../shared/cold-card.js";
 import { makeSender, realTimer, turnFirstUser, type Handle, type PaseoLike, type Snap, type Timer } from "./send.js";
 import { makeStore, type SessionRecord } from "./store.js";
@@ -16,11 +16,17 @@ export interface Job { id: string; anchor: number; sent: number; ownSeen: number
 export interface Agent {
   id: string; cwd: string; parent: string | null; labels: Record<string, string>; state: State; result?: string;
   anchor: number; due: number; deadline: number; ttlObs: number | null; turnStart: number | null; ownActive: boolean; job: Job | null;
+  /** The last check could not read the agent, so `not_idle` does not mean it was busy. */
+  blind?: boolean;
 }
 export interface Deps {
   env: NodeJS.ProcessEnv; now?: () => number; timer?: Timer; log?: (m: string) => void; cliTimeoutMs?: number;
 }
 const PARENT_LABEL = "paseo.parent-agent-id";
+/** R62: after a sleep, a job may still start this long before the cache expires (only its first request has to land in time). */
+const WAKE_MARGIN_MS = 60_000;
+/** R63: `compactAfterWake` takes this many agents per wake, whose last turn is at most this old. */
+const WAKE_MAX = 3, WAKE_WINDOW_MS = 12 * 3600e3;
 
 export function createPcic(deps: Deps) {
   const env = deps.env, now = deps.now ?? Date.now, timer = deps.timer ?? realTimer;
@@ -75,8 +81,19 @@ export function createPcic(deps: Deps) {
   const absorb = (a: Agent, s: Snap | null) => { if (s?.labels) a.labels = s.labels; if (s?.cwd) a.cwd = s.cwd; };
 
   const finish = (a: Agent, state: "done" | "skipped", result: string, ev: { event: string; reason?: string; tokens?: number | null; pre?: number | null; post?: number | null; mode?: string; ms?: number }) => {
+    const queued = a.state === "queued";
     if (a.state !== "active") { a.state = state; a.result = result; } // when the owner is back, the new turn owns the state
+    // R61: leave the cause for the guard. A job that ran for an earlier idle period says nothing about this one.
+    if (result !== "compacted" && result !== "claimed" && !(a.job && a.job.anchor !== a.anchor)) noteWhy(home, a.id, a.anchor, causeOf(a, ev.reason ?? result, queued));
     store.hist({ agent: a.id, ...ev });
+  };
+  /** R61: only what pcic knows; null for every other skip or failure. */
+  const causeOf = (a: Agent, reason: string, queued: boolean): string | null => {
+    if (reason === "late") { const gap = sleptThrough(home, cfg, now(), a); return gap ? (gap.kind === "restart" ? "restarted" : "asleep") : queued ? "many" : null; }
+    if (reason === "rate_cap") return "cap";
+    if (reason === "paused" || PAUSE_CODES.has(reason)) return "paused";
+    if (reason === "not_idle" || reason === "background_work") return a.blind ? null : "busy";
+    return reason === "opted_out" ? "opted_out" : null;
   };
   const skip = (a: Agent, reason: string) => finish(a, "skipped", reason, { event: "skipped", reason });
 
@@ -85,9 +102,11 @@ export function createPcic(deps: Deps) {
     if (!cfg.enabled) return "disabled";
     if (store.pause() !== null && (store.pause() as number) > now()) return "paused";
     const h = handle(a.id);
+    a.blind = true;
     try { await h.refresh(); } catch { return "not_idle"; }
     const s = h.current();
     if (!s) return "not_idle";
+    a.blind = false;
     absorb(a, s);
     if (!claudeOnly(s.provider ?? "claude") || s.archivedAt) return "excluded";
     if (optedOut(a)) return a.labels.pcic === "off" ? "opted_out" : "excluded";
@@ -119,7 +138,8 @@ export function createPcic(deps: Deps) {
         if (!s?.id || agents.has(s.id)) continue;
         if (!claudeOnly(s.provider) || s.archivedAt) continue;
         const a = mk(s.id, s.cwd ?? "", s.labels ?? {}, s.labels?.[PARENT_LABEL] ?? null);
-        if (optedOut(a) || s.internal || s.background) { a.state = "untracked"; continue; }
+        if (optedOut(a)) { a.state = "untracked"; noteWhy(home, a.id, now(), "opted_out"); continue; }
+        if (s.internal || s.background) { a.state = "untracked"; continue; }
         if (s.status === "running" || s.status === "initializing") continue;
         const rec = store.session(a.id);
         const act = Date.parse(s.updatedAt ?? "");
@@ -179,7 +199,7 @@ export function createPcic(deps: Deps) {
         try { const h = handle(a.id); await h.refresh(); absorb(a, h.current()); } catch {}
         if (agent.parentAgentId) a.parent = agent.parentAgentId;
         a.state = "active";
-        if (claudeOnly(agent.provider) && (a.labels.pcic === "off" || excluded(a))) { a.state = "untracked"; return; }
+        if (claudeOnly(agent.provider) && (a.labels.pcic === "off" || excluded(a))) { a.state = "untracked"; noteWhy(home, a.id, now(), "opted_out"); return; }
         const rec = store.session(a.id);
         const fresh = rec && a.turnStart !== null && (num(rec.writtenAt) ?? 0) >= a.turnStart && num(rec.lastAssistantAt) !== null;
         schedule(a, fresh ? (rec as SessionRecord).lastAssistantAt : now());
@@ -191,7 +211,9 @@ export function createPcic(deps: Deps) {
 
   // ---- sweeper --------------------------------------------------------------------------------
   async function sweep(): Promise<void> {
-    if (closed || sweeping) return;
+    if (closed) return;
+    try { tick(home, cfg, now(), !!paseo); } catch { log("pcic: cannot write alive.json"); } // R61: also while a sweep is still running
+    if (sweeping) return;
     cards.prune(); // R49: even before the first hook event gives us a client
     if (!paseo) return;
     sweeping = true;
@@ -201,21 +223,41 @@ export function createPcic(deps: Deps) {
       await cards.autoScan(); // R48: the fallback for the cards/ watcher
       const t = now();
       if (!cfg.enabled) { for (const a of agents.values()) if (a.state === "queued") { a.state = "done"; a.result = "disabled"; } return; }
+      const cold: Agent[] = [];
       for (const a of [...agents.values()]) {
         if (a.state !== "idle_wait") continue;
         if (a.anchor > t) schedule(a, t); // R9
-        if (optedOut(a)) { a.state = "untracked"; continue; }
-        if (t > a.deadline) { skip(a, "late"); continue; }
+        if (optedOut(a)) { a.state = "untracked"; noteWhy(home, a.id, a.anchor, "opted_out"); continue; }
+        if (t > a.deadline) {
+          // R62, R63: the deadline passed while the computer slept or Paseo was away.
+          const slept = !!sleptThrough(home, cfg, t, a);
+          const warm = a.anchor + effTtl(a, store.session(a.id)) * 1000 - WAKE_MARGIN_MS;
+          if (slept && t < warm) a.deadline = warm;
+          else if (slept && cfg.compactAfterWake && t - a.anchor <= WAKE_WINDOW_MS) { cold.push(a); continue; }
+          else { skip(a, "late"); continue; }
+        }
         if (t >= a.due) {
           const why = await check(a);
           if (a.state !== "idle_wait") continue;
-          if (why === "opted_out") { a.state = "untracked"; continue; } // R35: a label read at the check
+          if (why === "opted_out") { a.state = "untracked"; noteWhy(home, a.id, a.anchor, "opted_out"); continue; } // R35: a label read at the check
           if (why) { skip(a, why); continue; }
           a.state = "queued"; store.hist({ agent: a.id, event: "scheduled" });
         }
       }
+      await wake(cold, t);
       await dequeue();
     } catch { log("pcic: sweep failed"); } finally { sweeping = false; }
+  }
+
+  /** R63: of the agents that went cold while asleep, the most recently used that may be handled are queued; the others are late. */
+  async function wake(cold: Agent[], t: number) {
+    let taken = 0;
+    for (const a of cold.sort((x, y) => y.anchor - x.anchor)) {
+      const why = taken >= WAKE_MAX ? "late" : await check(a, false);
+      if (a.state !== "idle_wait") continue;
+      if (why) { skip(a, why); continue; }
+      taken++; a.deadline = t + 600_000; a.state = "queued"; store.hist({ agent: a.id, event: "scheduled", reason: "wake" });
+    }
   }
 
   /** R12: earliest deadline first, at most maxConcurrent in flight, a stagger between starts, an hourly cap. */
@@ -243,6 +285,8 @@ export function createPcic(deps: Deps) {
     /** R47: the RPC. `p` is the client the RPC handler received; with it the plugin can work after a daemon restart without waiting for a hook event. */
     choose: async (input: { cardId: string; choice: CardChoice; always?: boolean }, p?: PaseoLike) => { if (p && !closed) await startIfNeeded(p); reloadConfig(); return cards.choose(input); },
     autoScan: () => cards.autoScan(),
+    /** R60 */
+    cardStatus: (cardId: string) => { reloadConfig(); return cards.status(cardId); },
     /** R48: watch cards/ so an auto card is acted on within moments. Returns the closer. A failed watch is not fatal: the sweep scans too. */
     watchCards: (): (() => void) => {
       try {
