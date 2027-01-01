@@ -46,6 +46,7 @@ export function createPcic(deps: Deps) {
 
   const cards = makeCards({ home, env, now, cfg: () => cfg, store, log, paseo: () => paseo, sender });
   const watchers = new Set<FSWatcher>();
+  cards.recover(); // R60: before any event, so a compact card of a stopped run waits for the first scan
 
   const reloadConfig = () => {
     let sig = "";
@@ -286,8 +287,8 @@ export function createPcic(deps: Deps) {
     /** R47: the RPC. `p` is the client the RPC handler received; with it the plugin can work after a daemon restart without waiting for a hook event. */
     choose: async (input: { cardId: string; choice: CardChoice; always?: boolean }, p?: PaseoLike) => { if (p && !closed) await startIfNeeded(p); reloadConfig(); return cards.choose(input); },
     autoScan: () => cards.autoScan(),
-    /** R60 */
-    cardStatus: (cardId: string) => { reloadConfig(); return cards.status(cardId); },
+    /** R60. Like `choose`, the client the RPC brought lets the plugin send a recovered card without waiting for a hook event. */
+    cardStatus: (cardId: string, p?: PaseoLike) => { if (p && !closed) void startIfNeeded(p); reloadConfig(); return cards.status(cardId); },
     /** R48: watch cards/ so an auto card is acted on within moments. Returns the closer. A failed watch is not fatal: the sweep scans too. */
     watchCards: (): (() => void) => {
       try {

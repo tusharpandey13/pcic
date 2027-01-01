@@ -14,7 +14,7 @@ const money = (n) => (n === null || n === undefined ? "-" : String(Number(n.toPr
 /** The last line of the block text. The client transformer parses only this line (shared/cold-card.ts must stay in step; T38 checks it). */
 export function cardLine(c) {
   const e = c.est ?? {};
-  return `[pcic-card v1 ${c.cardId} idle=${Math.round(c.idleMs)} tokens=${Math.round(c.tokens)} resume=${money(e.resume)} compact=${money(e.compact)} checkpoint=${money(e.checkpoint)} awt=${c.awt ? 1 : 0}${c.auto ? ` auto=${c.then === "compact" ? "compact" : 1}` : ""}${c.why ? ` why=${c.why}` : ""}]`;
+  return `[pcic-card v1 ${c.cardId} idle=${Math.round(c.idleMs)} tokens=${Math.round(c.tokens)} resume=${money(e.resume)} compact=${money(e.compact)} checkpoint=${money(e.checkpoint)} awt=${c.awt ? 1 : 0}${c.auto ? " auto=1" : ""}${c.why ? ` why=${c.why}` : ""}]`;
 }
 
 /** Writes cards/<id>.json with mode 0600 (the card holds the owner's prompt). Throws on failure; the caller then blocks without a card. */

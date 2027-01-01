@@ -1,5 +1,6 @@
 // The cold-return card on the daemon side: the RPC `choose` (R47), auto mode (R48) and expiry (R49).
 // Never logs or records the prompt. Sends only the owner's own blocked prompt, `/clear` and `/compact` (R42).
+import { randomBytes } from "node:crypto";
 import { existsSync, readdirSync, renameSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { atomicWrite, num, ownerActive, readJson, safeName, setConfigKey } from "./common.mjs";
@@ -14,7 +15,7 @@ export type CardChoice = "resume" | "compact" | "checkpoint" | "dismiss";
 export type CardStatus = "sent" | "dismissed" | "already_used" | "not_idle" | "expired" | "failed";
 export interface CardResult { status: CardStatus; detail?: string }
 /** R60: what became of an auto compact card, for its row. `message` comes only with `not_sent`. */
-export interface CardState { state: "pending" | "sent" | "sent_full" | "sent_asis" | "not_sent" | "unknown"; message?: string }
+export interface CardState { state: "pending" | "sent" | "sent_full" | "sent_asis" | "not_sent" | "maybe_sent" | "unknown"; message?: string }
 /** An auto card (R48) is acted on only while it is this young; later the owner has probably moved on. */
 export const AUTO_MAX_AGE_MS = 10 * 60e3;
 
@@ -24,11 +25,15 @@ export interface CardDeps {
   sender: { turn(id: string, text: string, s: number, messageId?: string): Promise<Outcome>; compact(id: string, s: number, messageId?: string): Promise<Outcome>; say(id: string, text: string, messageId?: string): Promise<boolean> };
 }
 interface CardFile { v: number; cardId: string; agentId: string; prompt: string; createdAt: number; auto?: boolean; awt?: boolean; sessionId?: string; lastAssistantUuid?: string;
-  /** R60, on an auto card only: `compact` = compact then send; `send` = the compaction already ran (`result`), only the send is left. */
-  then?: "compact" | "send"; result?: "compacted" | "failed" }
+  /** R60. An auto compact card has `autoCompact`, not `auto`: a plugin older than 0.3.0 acts on `auto` cards and knows only `/clear`. */
+  autoCompact?: boolean;
+  /** R60, on an auto compact card: `compact` = compact then send; `send` = the compaction already ran (`result`), only the send is left. */
+  then?: "compact" | "send"; result?: "compacted" | "failed";
+  /** In a claimed card only: who holds it, and that the send has started. */
+  claim?: string; phase?: "sending"; usedAt?: number; outcome?: CardState["state"] }
 
 const valid = (c: unknown): c is CardFile => !!c && typeof c === "object" && typeof (c as CardFile).agentId === "string" && typeof (c as CardFile).prompt === "string" && num((c as CardFile).createdAt) !== null;
-const compacting = (c: CardFile) => c.auto === true && (c.then === "compact" || c.then === "send");
+const compacting = (c: Partial<CardFile>) => c.autoCompact === true && (c.then === "compact" || c.then === "send");
 
 export function makeCards(d: CardDeps) {
   const { home, now, store } = d;
@@ -65,13 +70,33 @@ export function makeCards(d: CardDeps) {
     try { atomicWrite(join(home, "guard", `${safeName(card.sessionId)}.json`), JSON.stringify({ lastAssistantUuid: card.lastAssistantUuid, at: now() })); } catch {}
   };
   /** The claimed card. It keeps no prompt, except (R60) while an auto compact card's message is not known to be sent. */
-  const writeUsed = (card: CardFile, keepPrompt: boolean, extra: { outcome?: CardState["state"] } = {}) => {
+  const writeUsed = (card: CardFile, keepPrompt: boolean, extra: Partial<CardFile> = {}) => {
     const { prompt, ...rest } = card;
     try { atomicWrite(usedPath(home, card.cardId), JSON.stringify({ ...rest, ...(keepPrompt ? { prompt } : {}), usedAt: now(), ...extra }), 0o600); } catch {}
   };
+  /** False once a newer plugin instance took the card back (`recover`). */
+  const holds = (cardId: string, claim: string) => (readJson(usedPath(home, cardId)) as Partial<CardFile> | null)?.claim === claim;
+
+  /**
+   * R60, at plugin start: an auto compact card that a stopped run left claimed waits for its send again (the scan sends it while it
+   * is young enough). One that stopped during the send is not sent again: the message may have arrived.
+   */
+  function recover(): void {
+    let files: string[] = [];
+    try { files = readdirSync(cardsDir(home)).filter((f) => f.endsWith(".used")); } catch { return; }
+    for (const f of files) {
+      const id = f.slice(0, -5);
+      const u = readJson(usedPath(home, id));
+      if (!CARD_ID.test(id) || !valid(u) || !compacting(u) || u.outcome) continue;
+      if (u.phase === "sending") { writeUsed(u, true, { usedAt: u.usedAt, outcome: "maybe_sent" }); store.hist({ agent: u.agentId, event: "card_failed", reason: "maybe_sent" }); continue; }
+      const { claim, phase, usedAt, ...card } = u;
+      try { atomicWrite(cardPath(home, id), JSON.stringify({ ...card, then: "send", result: card.result ?? "failed" }), 0o600); rmSync(usedPath(home, id), { force: true }); } catch { continue; }
+      store.hist({ agent: card.agentId, event: "card_fallback", reason: "interrupted" });
+    }
+  }
 
   /** R60: an auto compact card. Compact, then send; when the compaction fails or cannot be confirmed, send with the full context. */
-  async function compactThenSend(card: CardFile, compact: boolean, release: (over: Partial<CardFile>) => void): Promise<CardResult> {
+  async function compactThenSend(card: CardFile, compact: boolean, claim: string, release: (over: Partial<CardFile>) => void): Promise<CardResult> {
     const { cardId } = card, id = card.agentId;
     let result = card.result;
     if (compact) {
@@ -88,9 +113,11 @@ export function makeCards(d: CardDeps) {
     }
     // Busy (or the plugin lost its client) right before the send: keep the card; only the send is left, for the sweep.
     if (await idleNow(id)) { release({ then: "send", result }); return { status: "not_idle" }; }
+    if (!holds(cardId, claim)) return { status: "already_used" }; // a reloaded plugin sends it
+    writeUsed(card, true, { claim, phase: "sending", result });
     passGuard(card);
     const sent = await d.sender.say(id, card.prompt, msgId("prompt", cardId));
-    writeUsed(card, !sent, { outcome: !sent ? "not_sent" : result === "compacted" ? "sent" : result === "failed" ? "sent_full" : "sent_asis" });
+    writeUsed(card, !sent, { claim, outcome: !sent ? "not_sent" : result === "compacted" ? "sent" : result === "failed" ? "sent_full" : "sent_asis" });
     return sent ? { status: "sent" } : fail(card, "send_failed");
   }
 
@@ -99,12 +126,14 @@ export function makeCards(d: CardDeps) {
     if (!CARD_ID.test(cardId)) return { state: "unknown" };
     const card = readJson(cardPath(home, cardId));
     if (valid(card) && compacting(card)) return now() - card.createdAt > AUTO_MAX_AGE_MS ? { state: "not_sent", message: card.prompt } : { state: "pending" };
-    const u = readJson(usedPath(home, cardId)) as (Partial<CardFile> & { outcome?: CardState["state"]; usedAt?: number }) | null;
-    if (!u || (u.then !== "compact" && u.then !== "send")) return { state: "unknown" };
+    const u = readJson(usedPath(home, cardId)) as Partial<CardFile> | null;
+    if (!u || !compacting(u)) return { state: "unknown" };
     const message = typeof u.prompt === "string" ? u.prompt : undefined;
-    if (u.outcome) return u.outcome === "not_sent" && message !== undefined ? { state: u.outcome, message } : { state: u.outcome };
+    if (u.outcome) return (u.outcome === "not_sent" || u.outcome === "maybe_sent") && message !== undefined ? { state: u.outcome, message } : { state: u.outcome };
+    // No outcome and no message: something else answered this card (an older plugin, from its options).
+    if (message === undefined) return { state: "unknown" };
     // Claimed, no outcome, long past any compaction: Paseo or the plugin stopped in the middle of it.
-    if (message !== undefined && now() - (num(u.usedAt) ?? 0) > 2 * d.cfg().compactTimeoutSeconds * 1000) return { state: "not_sent", message };
+    if (now() - (num(u.usedAt) ?? 0) > 2 * d.cfg().compactTimeoutSeconds * 1000) return { state: u.phase === "sending" ? "maybe_sent" : "not_sent", message };
     return { state: "pending" };
   }
 
@@ -118,8 +147,12 @@ export function makeCards(d: CardDeps) {
     // The claim: only one caller wins the rename. The used file keeps no prompt.
     try { renameSync(cardPath(home, cardId), usedPath(home, cardId)); } catch { return { status: "already_used" }; }
     const { prompt } = card;
-    writeUsed(card, compacting(card));
-    const release = (over: Partial<CardFile> = {}) => { try { atomicWrite(cardPath(home, cardId), JSON.stringify({ ...card, ...over }), 0o600); rmSync(usedPath(home, cardId), { force: true }); } catch {} };
+    const claim = randomBytes(8).toString("hex");
+    writeUsed(card, compacting(card), { claim });
+    const release = (over: Partial<CardFile> = {}) => {
+      if (compacting(card) && !holds(cardId, claim)) return; // taken back by a reloaded plugin: leave its files alone
+      try { atomicWrite(cardPath(home, cardId), JSON.stringify({ ...card, ...over }), 0o600); rmSync(usedPath(home, cardId), { force: true }); } catch {}
+    };
     const always = !!input.always && (choice === "resume" || choice === "checkpoint" || choice === "compact");
     if (choice === "dismiss") { rmSync(usedPath(home, cardId), { force: true }); store.hist({ agent: card.agentId, event: "card_choice", choice, always: false }); return { status: "dismissed" }; }
 
@@ -136,7 +169,7 @@ export function makeCards(d: CardDeps) {
       return (await d.sender.say(id, prompt, msgId("prompt", cardId))) ? { status: "sent" } : fail(card, "send_failed");
     };
     try {
-      if (compacting(card)) return await compactThenSend(card, choice === "compact", release);
+      if (compacting(card)) return await compactThenSend(card, choice === "compact", claim, release);
       if (choice === "resume") { passGuard(card); return await sendPrompt(); }
       if (choice === "compact") {
         const t0 = now();
@@ -180,7 +213,7 @@ export function makeCards(d: CardDeps) {
       for (const f of files) {
         const id = f.slice(0, -5);
         const card = readJson(cardPath(home, id));
-        if (!valid(card) || card.auto !== true || !CARD_ID.test(id) || (!all && waiting.has(id))) continue;
+        if (!valid(card) || !(card.auto === true || compacting(card)) || !CARD_ID.test(id) || (!all && waiting.has(id))) continue;
         if (now() - card.createdAt > AUTO_MAX_AGE_MS) { giveUp(card, id); continue; }
         // R58: no automatic /clear or /compact while the owner is active; the blocked message goes out as it is. not_idle releases the claim: the next sweep tries again.
         const choice = card.then === "send" || ownerActive(home, d.cfg(), now()) ? "resume" : card.then === "compact" ? "compact" : "checkpoint";
@@ -193,6 +226,6 @@ export function makeCards(d: CardDeps) {
 
   /** R49 */
   const prune = () => pruneCards(home, now());
-  return { choose, autoScan, prune, status };
+  return { choose, autoScan, prune, status, recover };
 }
 export type Cards = ReturnType<typeof makeCards>;

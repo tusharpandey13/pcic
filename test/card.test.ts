@@ -4,7 +4,8 @@ import { existsSync, readFileSync, readdirSync, statSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { asst, fakeBin, hook, historyOf, readJsonFile, T0, tmp, transcript, writeConfig, MIN, type Tmp } from "./harness.js";
 import { cardLine } from "../server/card.mjs";
-import { parseCardLine } from "../shared/cold-card.js";
+import { findCard, parseCardLine } from "../shared/cold-card.js";
+import { blockMessage } from "../hook/pcic-hook.mjs";
 
 const NOW = T0 + 2 * 3600e3 + 14 * MIN;
 const run = (t: Tmp, p: string, prompt: string, extra: Record<string, string> = {}, sid = "sid1") => hook("UserPromptSubmit", { session_id: sid, transcript_path: p, prompt }, { ...t.env, PCIC_NOW: String(NOW), ...extra });
@@ -79,18 +80,33 @@ test("T45 R48 coldChoice checkpoint without an awt record: the guard passes as r
   assert.deepEqual(historyOf(t).map((h) => [h.event, h.choice]), [["guard_pass_setting", "resume_no_awt"]]); t.cleanup();
 });
 // T64 (R59): the guard side of coldChoice compact
-test("T64 (R59) coldChoice compact: the guard blocks once and writes an auto card that asks for a compaction; no awt record is needed", async () => {
+test("T64 (R59) coldChoice compact: the guard blocks once and writes a card that asks for a compaction; no awt record is needed", async () => {
   const t = tmp(); writeConfig(t, { coldChoice: "compact" }); const p = cold(t); const r = await run(t, p, "ZQX-PROMPT go");
-  assert.equal(r.code, 2); const c = readJsonFile(join(t.home, "cards", cardsOf(t)[0])); assert.deepEqual([c.auto, c.then, c.awt, c.prompt], [true, "compact", false, "ZQX-PROMPT go"]);
-  assert.match(r.stderr, /pcic is compacting first, then sends your message itself \(your setting\)\. To be asked instead: pcic config coldChoice ask/);
-  assert.match(r.stderr, /auto=compact\]\s*$/); assert.ok(r.stderr.trimEnd().length <= 600);
-  const tag = parseCardLine(r.stderr.trimEnd().split("\n").pop() as string); assert.deepEqual([tag?.auto, tag?.autoCompact], [true, true]);
+  assert.equal(r.code, 2); const c = readJsonFile(join(t.home, "cards", cardsOf(t)[0])); assert.deepEqual([c.autoCompact, c.then, c.awt, c.prompt], [true, "compact", false, "ZQX-PROMPT go"]);
+  assert.match(r.stderr, /pcic is compacting first, then sends your message itself \(your setting; after an update this needs a Paseo restart\)\. To be asked instead: pcic config coldChoice ask/);
+  assert.ok(r.stderr.trimEnd().length <= 600);
+  const card = findCard(r.stderr); assert.deepEqual([card?.auto, card?.autoCompact], [true, true]);
   assert.equal((await run(t, p, "ZQX-PROMPT go")).code, 0); assert.equal(cardsOf(t).length, 1); t.cleanup(); // the marker passes the resend
+});
+test("T64 (R59) a plugin and an app older than 0.3.0 never act on a compact card by themselves: they show it with its options", async () => {
+  const t = tmp(); writeConfig(t, { coldChoice: "compact" }); const r = await run(t, cold(t), "ZQX-PROMPT go");
+  const c = readJsonFile(join(t.home, "cards", cardsOf(t)[0])); assert.ok(c.auto !== true, "the old scan skips every card whose auto is not true, so it sends no /clear");
+  // The card line pattern of the 0.2.x client: it must still read the line, as a card to choose on.
+  const old = /^\[pcic-card v1 ([0-9a-f]{16}) idle=(\d+) tokens=(\d+) resume=(-|[\d.]+) compact=(-|[\d.]+) checkpoint=(-|[\d.]+) awt=([01])( auto=1)?\]$/;
+  const m = old.exec(r.stderr.trimEnd().split("\n").pop() as string); assert.ok(m); assert.equal(m[8], undefined); t.cleanup();
 });
 test("T64 (R59) with ownerActiveHours a held text says pcic does not compact when a person is active by then, and stays within 600", async () => {
   const t = tmp(); writeConfig(t, { coldChoice: "compact", ownerActiveHours: 3 }); const r = await run(t, cold(t), "[agent] ZQX-PROMPT a script asks");
-  assert.equal(r.code, 2); assert.match(r.stderr, /NOTHING FINISHED/); assert.match(r.stderr, /\(no compaction if you are active by then\)/); assert.match(r.stderr, /auto=compact\]\s*$/);
+  assert.equal(r.code, 2); assert.match(r.stderr, /NOTHING FINISHED/); assert.match(r.stderr, /\(no compaction if you are active by then\)/);
+  assert.equal(findCard(r.stderr)?.autoCompact, true);
   assert.ok(r.stderr.trimEnd().length <= 600, String(r.stderr.length)); t.cleanup();
+});
+test("T64 (R59) the longest held text keeps the setting line and the card line", () => {
+  const card = { cardId: "0123456789abcdef", idleMs: 863_999_000, tokens: 999_000, awt: true, auto: false, autoCompact: true, then: "compact", why: "restarted", est: { resume: 19.9, compact: 10.9, checkpoint: 0.123 } };
+  for (const why of ["asleep", "restarted", "cap"]) {
+    const text = blockMessage({ idleS: 863_999, ttlS: 3600, tokens: 999_000, model: "claude-opus-4-8", cfg: { ownerActiveHours: 3 }, prompt: "x".repeat(200), card: { ...card, why }, why } as any); // the JS default `card = null` types it as null
+    assert.ok(text.length <= 600, String(text.length)); const found = findCard(text); assert.deepEqual([found?.autoCompact, found?.why], [true, why]);
+  }
 });
 test("T41 the setting is validated: an unknown coldChoice means ask", async () => {
   const t = tmp(); writeConfig(t, { coldChoice: "always" }); const r = await run(t, cold(t), "x"); assert.equal(r.code, 2); assert.match(r.stderr, /Send the same message again/); t.cleanup();

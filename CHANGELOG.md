@@ -2,6 +2,7 @@
 
 ## 0.3.0 (1-Jan-2027)
 
+- Restart Paseo after updating. Until then the new hooks run with the old plugin, which shows a compact card with its options and does nothing by itself.
 - Compact and send without being asked: `coldChoice` `compact`, or the new card option `Compact, then send (don't ask again)`. When a message arrives after the cache expired, pcic runs `/compact` and sends the message itself; awt is not needed. If the compaction fails, the message goes with the full context. Only if it cannot be sent at all does the row say so and show it to copy. Default stays `ask`.
 - The block message and the card now say why the timer missed, when pcic knows: computer or Paseo off or asleep, Paseo restarted, agent busy, too many agents at once, hourly limit, paused, or opted out.
 - After a sleep, a compaction still runs when at least a minute of cache is left. New key `compactAfterWake` (default off) also compacts, on wake, agents that went cold meanwhile, at the full price: at most 3, none older than 12 hours.

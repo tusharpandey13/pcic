@@ -79,7 +79,9 @@ Your blocked prompt is kept in a file in the state dir (`cards/`, mode 0600, del
 
 pcic sends these only when the agent is idle (a running agent answers "busy" and you can choose again), and a card answers once. Estimates are rough: the checkpoint figure assumes a fresh session starts with `freshContextTokens` tokens (20,000) at the write price.
 
-**Compact and send without being asked:** pick `Compact, then send (don't ask again)` on a card, or run `node bin/pcic.mjs config coldChoice compact`. From then on pcic blocks a cold message once, runs `/compact` and sends your message itself, with no click and no awt needed; a small grey row says so and about what it saved. Your message is not lost: if the compaction fails, it is sent with the full context instead. Only if it cannot be sent at all (the send fails too, or the agent stays busy for 10 minutes) does the row say so and show the message to copy.
+**Compact and send without being asked:** pick `Compact, then send (don't ask again)` on a card, or run `node bin/pcic.mjs config coldChoice compact`. From then on pcic blocks a cold message once, runs `/compact` and sends your message itself, with no click and no awt needed; a small grey row says so and about what it saved. Your message is not lost: if the compaction fails, it is sent with the full context instead. Only if it cannot be sent at all (the send fails too, or the agent stays busy for 10 minutes) does the row say so and show the message to copy. If Paseo stops in between, the message is sent at the next start when it is under 10 minutes old; one cut off during the send itself is not sent twice, and the row shows it.
+
+**After an update, restart Paseo.** The hooks are new as soon as the files are; the plugin and the app are new only after the restart, and until then a compact card just shows its options.
 
 "Don't ask again" saves `coldChoice` in `config.json`:
 

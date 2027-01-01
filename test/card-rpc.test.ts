@@ -152,7 +152,11 @@ test("T41 the cards/ watcher notices a new auto card and acts once", async () =>
 });
 
 // T65, T66 (R59, R60): coldChoice compact. Compact, then send; the message is never lost.
-const auto = (r: Rig, over: Record<string, unknown> = {}) => mkCard(r, { auto: true, then: "compact", awt: false, ...over });
+const auto = (r: Rig, over: Record<string, unknown> = {}) => mkCard(r, { autoCompact: true, then: "compact", awt: false, ...over });
+/** What a stopped plugin leaves behind: a claimed compact card with its message and no outcome. */
+const claimed = (r: Rig, over: Record<string, unknown> = {}) => writeFileSync(usedPath(r.t.home, CARD), JSON.stringify({ v: 1, cardId: CARD, agentId: ID, sessionId: "sid1", lastAssistantUuid: "a1", createdAt: r.clock.now(), autoCompact: true, then: "compact", prompt: PROMPT, claim: "gone", usedAt: r.clock.now(), ...over }), { mode: 0o600 });
+const newStart = async (r: Rig) => { const p = createPcic({ env: r.t.env, now: r.clock.now, timer: r.clock.timer, log: () => {} }); await p.start(r.paseo); return p; };
+const oneCards = (r: Rig) => writeCard(r.t.home, { cardId: "ffffffffffffffff", createdAt: r.clock.now() }); // makes cards/
 const outcome = (r: Rig) => r.pcic.cardStatus(CARD);
 const events = (r: Rig, event: string) => historyOf(r.t).filter((e) => e.event === event).map((e) => e.reason);
 
@@ -198,7 +202,7 @@ test("T66 (R60) busy right after the compaction: the next sweep only sends, with
 });
 test("T66 (R60) a run cut off by a restart shows as not sent; an unknown card is unknown", async () => {
   const r = await setup(); writeCard(r.t.home, { cardId: "ffffffffffffffff", createdAt: r.clock.now() });
-  const used = { v: 1, cardId: CARD, agentId: ID, createdAt: r.clock.now(), auto: true, then: "compact", prompt: PROMPT, usedAt: r.clock.now() };
+  const used = { v: 1, cardId: CARD, agentId: ID, createdAt: r.clock.now(), autoCompact: true, then: "compact", prompt: PROMPT, usedAt: r.clock.now() };
   writeFileSync(usedPath(r.t.home, CARD), JSON.stringify(used)); assert.deepEqual(outcome(r), { state: "pending" });
   await r.clock.advance(11 * 60e3); assert.deepEqual(outcome(r), { state: "not_sent", message: PROMPT });
   assert.deepEqual(r.pcic.cardStatus("0000000000000000"), { state: "unknown" }); assert.deepEqual(r.pcic.cardStatus("../x"), { state: "unknown" }); r.cleanup();
@@ -206,6 +210,49 @@ test("T66 (R60) a run cut off by a restart shows as not sent; an unknown card is
 test("T66 (R58, R60) while a person is active the message goes out as it is, without /compact", async () => {
   const r = await setup({ cfg: { ownerActiveHours: 3 } }); writeFileSync(join(r.t.home, "owner.json"), JSON.stringify({ at: r.clock.now() }));
   auto(r); await r.pcic.autoScan(); assert.deepEqual(sentTexts(r), [PROMPT]); assert.deepEqual(outcome(r), { state: "sent_asis" }); r.cleanup();
+});
+
+test("T66 (R60) stopped during the compaction: at the next start the message is sent once with the full context", async () => {
+  const r = await setup(); oneCards(r); claimed(r); const next = await newStart(r);
+  assert.deepEqual(next.cardStatus(CARD), { state: "pending" });
+  await next.autoScan(); await next.autoScan(); await settle();
+  assert.deepEqual(sentTexts(r), [PROMPT]); assert.deepEqual(next.cardStatus(CARD), { state: "sent_full" });
+  assert.deepEqual(events(r, "card_fallback"), ["interrupted"]); const third = await newStart(r); await third.autoScan(); assert.deepEqual(sentTexts(r), [PROMPT]);
+  third.cleanup(); next.cleanup(); r.cleanup();
+});
+test("T66 (R60) stopped while sending: not sent again, and the row gets the message back as maybe sent", async () => {
+  const r = await setup(); oneCards(r); claimed(r, { phase: "sending" }); const next = await newStart(r);
+  await next.autoScan(); await next.autoScan(); await settle();
+  assert.deepEqual(sentTexts(r), []); assert.deepEqual(next.cardStatus(CARD), { state: "maybe_sent", message: PROMPT });
+  assert.ok(!existsSync(cardPath(r.t.home, CARD))); assert.equal(statSync(usedPath(r.t.home, CARD)).mode & 0o777, 0o600); next.cleanup(); r.cleanup();
+});
+test("T66 (R60) stopped more than 10 minutes ago: nothing is sent, and the row gets the message back", async () => {
+  const r = await setup(); oneCards(r); claimed(r, { createdAt: r.clock.now() - 11 * 60e3, usedAt: r.clock.now() - 11 * 60e3 }); const next = await newStart(r);
+  await next.autoScan(); await settle();
+  assert.deepEqual(sentTexts(r), []); assert.deepEqual(next.cardStatus(CARD), { state: "not_sent", message: PROMPT }); next.cleanup(); r.cleanup();
+});
+test("T66 (R60) a reload while the old instance compacts: the new one sends, and the old one does not", async () => {
+  const r = await setup(); auto(r); const end = r.paseo.onTurnEnd; let next: Awaited<ReturnType<typeof newStart>> | undefined;
+  r.paseo.onTurnEnd = async (id, text, x) => { await end(id, text, x); if (!next) { next = await newStart(r); await next.autoScan(); } };
+  await r.pcic.autoScan(); await r.pcic.autoScan(); await next!.autoScan(); await settle();
+  assert.deepEqual(sentTexts(r), ["/compact", PROMPT]); assert.deepEqual(r.pcic.cardStatus(CARD), { state: "sent_full" }); next!.cleanup(); r.cleanup();
+});
+test("T66 (R60) a reload while the old instance compacts and the agent stays busy: the old one leaves the card alone, and it is sent once", async () => {
+  const r = await setup(); auto(r); const snap = r.paseo.agents_.get(ID)!.snap; const end = r.paseo.onTurnEnd; let next: Awaited<ReturnType<typeof newStart>> | undefined;
+  r.paseo.onTurnEnd = async (id, text, x) => { await end(id, text, x); if (!next) { snap.status = "running"; next = await newStart(r); await next.autoScan(); } };
+  await r.pcic.autoScan(); assert.deepEqual(sentTexts(r), ["/compact"]); assert.equal(readJsonFile(cardPath(r.t.home, CARD)).result, "failed", "the card the new instance put back");
+  snap.status = "idle"; await next!.autoScan(); await r.pcic.autoScan(); await settle();
+  assert.deepEqual(sentTexts(r), ["/compact", PROMPT]); next!.cleanup(); r.cleanup();
+});
+test("T66 (R60) the row's own call brings the client after a restart, so the next sweep sends", async () => {
+  const r = await setup(); oneCards(r); claimed(r); const next = createPcic({ env: r.t.env, now: r.clock.now, timer: r.clock.timer, log: () => {} });
+  await next.sweep(); await settle(); assert.deepEqual(sentTexts(r), [], "no client yet");
+  assert.deepEqual(next.cardStatus(CARD, r.paseo), { state: "pending" }); await next.sweep(); await settle();
+  assert.deepEqual(sentTexts(r), [PROMPT]); next.cleanup(); r.cleanup();
+});
+test("T66 (R60) a compact card an older plugin answered from its options is unknown, not pending for ever", async () => {
+  const r = await setup(); oneCards(r); claimed(r, { prompt: undefined, claim: undefined }); const next = await newStart(r); await next.autoScan(); await settle();
+  assert.deepEqual(sentTexts(r), []); assert.deepEqual(next.cardStatus(CARD), { state: "unknown" }); next.cleanup(); r.cleanup();
 });
 
 // T42 (R49)

@@ -89,14 +89,16 @@ export function blockMessage({ idleS, ttlS, tokens, model, cfg, prompt, card = n
   const head = `pcic: this agent's prompt cache has likely expired (idle ${fmtIdle(idleS)}; cache lasts ${fmtTtl(ttlS)}). Context about ${kfmt(tokens)} tokens.`;
   // R58: Paseo still tells a parent the blocked turn "finished" and quotes this text, so its first line says that nothing did.
   const held = cfg?.ownerActiveHours > 0;
-  const notDone = card?.auto
-    ? "pcic: NOTHING FINISHED. This is not a reply: the message is held and will be sent by pcic."
+  const byItself = !!(card?.auto || card?.autoCompact);
+  const notDone = byItself
+    ?"pcic: NOTHING FINISHED. This is not a reply: the message is held and will be sent by pcic."
     : "pcic: NOTHING FINISHED. This is not a reply: the message was held back and has not run.";
   // R58: with the key on, an auto card is sent as it is when a person has written somewhere by then.
-  const auto = card?.then === "compact"
-    ? `pcic is compacting first, then sends your message itself (your setting)${held ? " (no compaction if you are active by then)" : ""}. To be asked instead: pcic config coldChoice ask`
+  // The client knows a compact card by this line's first words (COMPACT_MARK in shared/cold-card.ts).
+  const auto = card?.autoCompact
+    ? `pcic is compacting first, then sends your message itself (your setting; after an update this needs a Paseo restart)${held ? " (no compaction if you are active by then)" : ""}. To be asked instead: pcic config coldChoice ask`
     : `pcic is continuing from a checkpoint (your setting): /clear, then your message${held ? " (no /clear if you are active by then)" : ""}. To be asked instead: pcic config coldChoice ask`;
-  const lines = card?.auto
+  const lines = byItself
     ? [head, auto]
     : [
       head,
@@ -107,12 +109,15 @@ export function blockMessage({ idleS, ttlS, tokens, model, cfg, prompt, card = n
     ];
   if (reason) lines.splice(1, 0, reason);
   const tag = card ? "\n" + cardLine(card) : "";
-  if (held) {
-    lines.unshift(notDone);
-    // The card line must survive the 600-character limit: drop option lines from the end to make room.
-    while (lines.length > (reason ? 4 : 3) && (lines.join("\n") + tag).length > 600) lines.pop();
+  if (held) lines.unshift(notDone);
+  // The card line must survive the 600-character limit. With options, drop option lines from the end to make room;
+  // without them the setting line must stay, so the cause goes (the card line still names it).
+  if (byItself) {
+    if (reason && (lines.join("\n") + tag).length > 600) lines.splice(lines.indexOf(reason), 1);
+  } else {
+    if (held) while (lines.length > (reason ? 4 : 3) && (lines.join("\n") + tag).length > 600) lines.pop();
+    while (reason && lines.length > 3 && (lines.join("\n") + tag).length > 600) lines.pop();
   }
-  while (reason && lines.length > 3 && (lines.join("\n") + tag).length > 600) lines.pop();
   const base = lines.join("\n");
   const flat = String(prompt ?? "").replace(/\s+/g, " ").trim();
   // The echo (J3.4: the block erases the prompt from the input) is the longest of 60, 40 or 20 characters that still fits.
@@ -176,9 +181,9 @@ async function guard(input, env, cfg, home) {
   let card = null, why = null;
   try { why = whyMissed(home, cfg, agent, last.at, ttlS, now); } catch {} // R61
   try {
-    const auto = cfg.coldChoice === "checkpoint" || cfg.coldChoice === "compact";
-    const awt = !!env.AWT_DIR && isDir(env.AWT_DIR);
-    card = { v: 1, cardId: randomBytes(8).toString("hex"), agentId: agent, sessionId: input.session_id, lastAssistantUuid: last.uuid, prompt, createdAt: now, model: last.model ?? null, tokens, idleMs: idleS * 1000, awt, auto, ...(cfg.coldChoice === "compact" ? { then: "compact" } : {}), ...(why ? { why } : {}), est: await estimates({ tokens, ttlS, model: last.model, cfg, prompt, env }) };
+    const auto = cfg.coldChoice === "checkpoint"; // a compact card is `autoCompact` instead, so an older plugin only shows it
+    const awt =!!env.AWT_DIR && isDir(env.AWT_DIR);
+    card = { v: 1, cardId: randomBytes(8).toString("hex"), agentId: agent, sessionId: input.session_id, lastAssistantUuid: last.uuid, prompt, createdAt: now, model: last.model ?? null, tokens, idleMs: idleS * 1000, awt, auto, ...(cfg.coldChoice === "compact" ? { autoCompact: true, then: "compact" } : {}), ...(why ? { why } : {}), est: await estimates({ tokens, ttlS, model: last.model, cfg, prompt, env }) };
     writeCard(home, card);
   } catch { card = null; }
   return { code: 2, stdout: "", stderr: blockMessage({ idleS, ttlS, tokens, model: last.model, cfg, prompt, card, why }) + "\n" };

@@ -5,6 +5,8 @@ import { z } from "zod";
 
 /** The block text of the guard (R33) starts with this; the transformer needs it plus a card line (R45). */
 export const COLD_MARK = "pcic: this agent's prompt cache has likely expired";
+/** R59: the first words of the block's setting line under `coldChoice` `compact`. The card line carries no token for it, so an older app still draws the card with its options. */
+export const COMPACT_MARK = "pcic is compacting first";
 /** Paseo 0.16.2 rejects a plugin id or kind that does not match this (the app throws, and the whole client entry is dropped). */
 export const PASEO_ID = /^[a-z][a-z0-9-]*$/;
 export const CARD_KIND = "pcic-cold-card";
@@ -46,7 +48,7 @@ export const chooseRpc = defineRpc({
   output: z.object({ status: z.enum(STATUSES), detail: z.string().optional() }),
 });
 
-export const CARD_STATES = ["pending", "sent", "sent_full", "sent_asis", "not_sent", "unknown"] as const;
+export const CARD_STATES = ["pending", "sent", "sent_full", "sent_asis", "not_sent", "maybe_sent", "unknown"] as const;
 /** R60: the row of an auto compact card asks what became of the message. */
 export const statusRpc = defineRpc({
   name: "pcic.card",
@@ -55,14 +57,14 @@ export const statusRpc = defineRpc({
 });
 export type CardState = { state: (typeof CARD_STATES)[number]; message?: string };
 
-const LINE = /^\[pcic-card v1 ([0-9a-f]{16}) idle=(\d+) tokens=(\d+) resume=(-|[\d.]+) compact=(-|[\d.]+) checkpoint=(-|[\d.]+) awt=([01])(?: auto=(1|compact))?(?: why=([a-z_]+))?\]$/;
+const LINE = /^\[pcic-card v1 ([0-9a-f]{16}) idle=(\d+) tokens=(\d+) resume=(-|[\d.]+) compact=(-|[\d.]+) checkpoint=(-|[\d.]+) awt=([01])(?: auto=(1))?(?: why=([a-z_]+))?\]$/;
 const usd = (s: string): number | null => (s === "-" ? null : Number(s));
 
 /** Parses one `[pcic-card v1 ...]` line (the format written by server/card.mjs `cardLine`). Null when malformed. */
 export function parseCardLine(line: string): CardData | null {
   const m = LINE.exec(line.trim());
   if (!m) return null;
-  const d = { cardId: m[1], idleMs: Number(m[2]), tokens: Number(m[3]), resume: usd(m[4]), compact: usd(m[5]), checkpoint: usd(m[6]), awt: m[7] === "1", auto: !!m[8], ...(m[8] === "compact" ? { autoCompact: true } : {}), ...(m[9] ? { why: m[9] } : {}) };
+  const d = { cardId: m[1], idleMs: Number(m[2]), tokens: Number(m[3]), resume: usd(m[4]), compact: usd(m[5]), checkpoint: usd(m[6]), awt: m[7] === "1", auto: !!m[8], ...(m[9] ? { why: m[9] } : {}) };
   const ok = cardDataSchema.safeParse(d);
   return ok.success ? ok.data : null;
 }
@@ -71,7 +73,11 @@ export function parseCardLine(line: string): CardData | null {
 export function findCard(text: unknown): CardData | null {
   if (typeof text !== "string" || !text.includes(COLD_MARK)) return null;
   const lines = text.split("\n");
-  for (let i = lines.length - 1; i >= 0; i--) if (lines[i].trimStart().startsWith("[pcic-card ")) return parseCardLine(lines[i]);
+  for (let i = lines.length - 1; i >= 0; i--) {
+    if (!lines[i].trimStart().startsWith("[pcic-card ")) continue;
+    const card = parseCardLine(lines[i]);
+    return card && lines.some((l) => l.trimStart().startsWith(COMPACT_MARK)) ? { ...card, auto: true, autoCompact: true } : card;
+  }
   return null;
 }
 
@@ -146,9 +152,13 @@ export function compactNote(d: CardData, s: CardState | null): { text: string; m
     case "sent_full": return row("could not compact, so it sent your message with the full context");
     case "sent_asis": return row("sent your message with the full context, without compacting (you were active)");
     case "not_sent": return row(s.message === undefined ? "your message was not sent. Send it again." : "your message was not sent. Copy it from here and send it again:", true, s.message ?? null);
+    case "maybe_sent": return row("your message may not have arrived: Paseo or pcic stopped while sending it. If the agent did not answer it, copy it from here and send it again:", true, s.message ?? null);
     default: return row("set to compact first, then send your message");
   }
 }
+
+/** R60: how long the row waits before it asks again. `errors` counts the failed calls in a row; a daemon restart can take minutes. */
+export const askDelayMs = (errors: number): number => Math.min(5000 * 2 ** Math.max(0, errors - 1), 60_000);
 
 export interface ViewOption { id: string; choice: Exclude<Choice, "dismiss">; always: boolean; label: string }
 export interface View { header: string; why: string | null; auto: string | null; options: ViewOption[] }

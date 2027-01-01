@@ -2,7 +2,7 @@
 import { useEffect, useRef, useState } from "react";
 import { Pressable, Text, View } from "react-native";
 import { useRpc, type PluginTimelineItemProps } from "@getpaseo/plugin/client";
-import { chooseRpc, compactNote, pendingText, resultText, statusRpc, viewModel, type CardData, type CardState, type NoteData } from "../shared/cold-card";
+import { askDelayMs, chooseRpc, compactNote,pendingText, resultText, statusRpc, viewModel, type CardData, type CardState, type NoteData } from "../shared/cold-card";
 
 /** R52: one small grey row (same renderer as the card, a data variant). */
 export function ColdCard({ item, theme }: PluginTimelineItemProps<CardData | NoteData>) {
@@ -22,9 +22,10 @@ function CompactRow({ data, theme }: { data: CardData; theme: PluginTimelineItem
       try {
         const s = await rpc.current({ cardId: data.cardId });
         if (!live) return;
+        errors = 0;
         setStatus(s);
-        if (!compactNote(data, s).done) timer = setTimeout(() => void ask(), 5000);
-      } catch { if (live && ++errors < 3) timer = setTimeout(() => void ask(), 5000); }
+        if (!compactNote(data, s).done) timer = setTimeout(() => void ask(), askDelayMs(0));
+      } catch { if (live) timer = setTimeout(() => void ask(), askDelayMs(++errors)); }
     };
     void ask();
     return () => { live = false; if (timer) clearTimeout(timer); };
